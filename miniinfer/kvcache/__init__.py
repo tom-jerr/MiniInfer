@@ -23,6 +23,8 @@ from .memory_pool import (
   TokenAllocator,
 )
 from .radix_cache import RadixCache
+from .unified_pool import CacheComponentSpec, UnifiedKVCachePool, qwen35_cache_components
+from .unified_radix import ComponentRule, ResourceRef, UnifiedRadixIndex
 
 __all__ = [
   # Manager
@@ -38,4 +40,10 @@ __all__ = [
   "IRequestPool",
   "IPrefixCache",
   "RadixCache",
+  "CacheComponentSpec",
+  "UnifiedKVCachePool",
+  "qwen35_cache_components",
+  "ComponentRule",
+  "ResourceRef",
+  "UnifiedRadixIndex",
 ]

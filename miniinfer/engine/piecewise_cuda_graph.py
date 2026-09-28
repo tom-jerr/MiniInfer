@@ -1,91 +1,56 @@
-"""Piecewise CUDA graph for prefill（MoE-extensible）。
+"""Breakable CUDA Graph runner for prefill.
 
-背景：prefill 走 varlen attention，total_tokens 随 batch 变化，无法像 decode 那样
-按 power-of-2 batch size 直接捕获单图。vLLM 的 cuDAG 用 **piecewise** 思路：把
-forward 拆成若干 segment，**静态形状的 segment（GEMM/norm/embedding）用 cuda
-graph 捕获**，**动态形状的 segment（varlen attention、未来的 MoE router/grouped
-GEMM）eager 执行**，二者通过预分配 buffer 串联。
+Prefill contains graph-friendly dense work and dynamic operations such as
+variable-length attention and MoE routing.  The runner pads token inputs to a
+static bucket and captures the model as a :class:`BreakableCUDAGraph`:
 
-可扩展性（MoE）：
-- ``Segment`` 注册机制：每个 segment 声明是否 ``eager``（动态，不捕获）。
-- dense 模型：1 个 captured segment（整层 forward，v1 用「按 token bucket 全量
-  捕获 + dummy padding seq」让 varlen attention 也能进图）。
-- MoE 模型（后续）：把 MoE 的 router + grouped GEMM 注册为 eager segment，前后的
-  dense GEMM 仍 captured —— 框架按注册顺序串联，无需改 runner。
+* dense regions are real ``torch.cuda.CUDAGraph`` segments;
+* attention and MoE ``forward`` functions are saved as eager graph breaks;
+* fixed-address tensors bridge captured and eager regions;
+* input/metadata buffers are updated in place before replay.
 
-v1（dense，本提交）：
-- 按 token bucket（powers of 2 ≤ max_extend_len）捕获整层 forward。
-- 用 dummy padding sequence 把 total_tokens 补到 bucket：dummy token 的
-  out_cache_loc 指向保留的 page 0，KV 写入 page 0（覆盖，无害）；varlen attention
-  处理 [actual + dummy] = [bucket]，输出 [bucket]，末尾取 [:actual]。
-- 静态 buffer：input_ids/positions/out_cache_loc [bucket]、cu_seqlens_q/k
-  [max_nseq+2]、seq_lens/extend_seq_lens [max_nseq] 等，replay 前 in-place 更新。
-
-注意：v1 仅支持 **无 prefix-cache 命中** 的 prefill（q/k/v 即 extend tokens，
-  路径简单）。命中 prefix cache 时回落 eager（forward_extend 原路径）。MoE 接入
-  时再按 segment 拆分。
+The current admission policy intentionally remains conservative: only EXTEND
+batches without prefix-cache hits are replayed.  Unsupported shapes fall back
+to the normal eager prefill path in ``ModelRunner``.
 """
+
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
+from miniinfer.engine.breakable_cuda_graph import (
+  BreakableCUDAGraph,
+  BreakableCUDAGraphCapture,
+  eager_on_graph,
+)
 from miniinfer.utils import get_logger
 
 logger = get_logger(__name__)
 
 
-@dataclass
-class Segment:
-  """一个 forward segment。
+@dataclass(frozen=True)
+class BreakableMethod:
+  """An object method that must stay eager between captured segments."""
 
-  Attributes:
-    name: 段名。
-    eager: True=动态形状，每步 eager 执行（varlen attention / MoE router）；
-      False=静态形状，按 bucket 捕获 cuda graph。
-    run: 执行函数 ``run(ctx) -> None``，读写 ctx 中的 buffer。
-  """
-
-  name: str
-  eager: bool
-  run: Callable[["ReplayContext"], None]
-
-
-@dataclass
-class ReplayContext:
-  """replay 时各 segment 共享的上下文（buffer + 元信息）。"""
-
-  bucket: int
-  actual_tokens: int
-  # 静态 buffer（replay 前 in-place 更新内容）
-  input_ids: torch.Tensor
-  positions: torch.Tensor
-  out_cache_loc: torch.Tensor
-  # 由 attn_backend 的 extend cuda-graph metadata 提供
-  attn_metadata: Any = None
-  # 自定义槽位（MoE 等 segment 可挂载中间 buffer）
-  slots: Dict[str, Any] = field(default_factory=dict)
+  owner: Any
+  method_name: str = "forward"
 
 
 class PiecewiseCudaGraphRunner:
-  """Prefill 的 piecewise cuda graph runner（MoE-extensible）。
-
-  用法：
-    runner = PiecewiseCudaGraphRunner(model_runner, buckets=[1024,2048,4096,8192])
-    runner.register_segment(Segment("forward", eager=False, run=...))
-    runner.capture()           # 每个 bucket 捕获
-    out = runner.replay(fb)    # prefill 时调用
-  """
+  """Capture and replay bucketed prefill as a breakable CUDA graph."""
 
   def __init__(
     self,
     model_runner: Any,
-    buckets: Optional[List[int]] = None,
+    buckets: list[int] | None = None,
     max_nseq: int = 256,
-  ):
+  ) -> None:
     self.model_runner = model_runner
     self.device = model_runner.device
     self.dtype = model_runner.config.dtype
@@ -93,73 +58,129 @@ class PiecewiseCudaGraphRunner:
     self.attn_backend = model_runner.attn_backend
     self.model = model_runner.model
     self.max_nseq = max_nseq
-    cfg = model_runner.model_config
-    self.vocab_size = cfg.vocab_size
-    self.hidden_size = cfg.hidden_size
-    self.page_size = self.kv_cache_mgr.page_size
-    # token bucket（powers of 2 ≤ max_extend_len）
+    self.vocab_size = model_runner.model_config.vocab_size
+
     max_extend = getattr(model_runner.config, "max_extend_len", 8192)
     if buckets is None:
-      buckets = []
-      b = 1024
-      while b <= max_extend:
-        buckets.append(b)
-        b *= 2
-    self.buckets = buckets
-    # segment 注册（顺序执行）
-    self.segments: List[Segment] = []
-    # 每个 bucket 的捕获产物：{bucket: {"graph":..., "buffers":..., "output_logits":...}}
-    self.graphs: Dict[int, dict] = {}
+      configured = os.getenv("MINIINFER_PREFILL_CG_BUCKETS", "").strip()
+      if configured:
+        buckets = [int(value) for value in configured.split(",") if value.strip()]
+        if any(bucket <= 0 or bucket > max_extend for bucket in buckets):
+          raise ValueError(
+            "MINIINFER_PREFILL_CG_BUCKETS values must be in "
+            f"[1, {max_extend}], got {buckets}"
+          )
+      else:
+        buckets = []
+        bucket = 1024
+        while bucket <= max_extend:
+          buckets.append(bucket)
+          bucket *= 2
+    self.buckets = sorted(set(buckets))
+
+    self.graphs: dict[int, dict[str, Any]] = {}
+    self._extra_breakable_methods: list[BreakableMethod] = []
+    self._graph_pool: tuple[int, int] | None = None
     self._captured = False
 
-  # ------------------------------------------------------------------
-  # segment 注册（MoE 扩展点）
-  # ------------------------------------------------------------------
-  def register_segment(self, seg: Segment) -> None:
-    self.segments.append(seg)
+  def register_breakable_fn(self, owner: Any, method_name: str = "forward") -> None:
+    """Register an additional method to save and execute eagerly in BCG."""
+    method = getattr(owner, method_name, None)
+    if not callable(method):
+      raise TypeError(f"{owner!r}.{method_name} is not callable")
+    self._extra_breakable_methods.append(BreakableMethod(owner, method_name))
 
   def is_available(self) -> bool:
-    return self._captured and len(self.graphs) > 0
+    return self._captured and bool(self.graphs)
 
-  def _bucket_for(self, total_tokens: int) -> Optional[int]:
-    for b in self.buckets:
-      if total_tokens <= b:
-        return b
-    return None  # 超过最大 bucket，回落 eager
+  def _bucket_for(self, total_tokens: int) -> int | None:
+    for bucket in self.buckets:
+      if total_tokens <= bucket and (not self._captured or bucket in self.graphs):
+        return bucket
+    return None
 
-  # ------------------------------------------------------------------
-  # capture
-  # ------------------------------------------------------------------
   def capture(self) -> None:
     from miniinfer.scheduler.scheduler_batch import ForwardBatch, ForwardMode
+
+    if not torch.cuda.is_available():
+      logger.info("Breakable prefill CUDA graph disabled: CUDA is unavailable")
+      self._captured = True
+      return
+
+    if self._graph_pool is None:
+      self._graph_pool = torch.cuda.graph_pool_handle()
 
     for bucket in self.buckets:
       try:
         self._capture_bucket(bucket, ForwardBatch, ForwardMode)
-      except Exception as e:
-        logger.warning(f"PiecewiseCudaGraph: capture bucket={bucket} failed: {e!r}; skip")
+      except Exception as error:  # noqa: BLE001 - one failed bucket must fall back
+        logger.warning(f"BreakableCudaGraph: capture bucket={bucket} failed: {error!r}; skip")
     self._captured = True
     logger.info(
-      f"PiecewiseCudaGraph captured buckets={list(self.graphs.keys())} "
-      f"(segments={[s.name for s in self.segments]})"
+      "BreakableCudaGraph captured buckets=%s segments=%s eager_breaks=%s",
+      list(self.graphs),
+      {bucket: len(item["graph"].segments) for bucket, item in self.graphs.items()},
+      {bucket: len(item["graph"].breakable_fns) for bucket, item in self.graphs.items()},
     )
 
-  def _capture_bucket(self, bucket: int, ForwardBatch, ForwardMode) -> None:
+  def _default_breakable_methods(self) -> list[BreakableMethod]:
+    methods = [BreakableMethod(self.attn_backend)]
+
+    # Grouped expert dispatch has dynamic routing/sorting and remains eager.
+    # Import lazily so dense-only users do not pay the MoE import cost.
+    try:
+      from miniinfer.layers.fused_moe import FusedMoE
+
+      methods.extend(
+        BreakableMethod(module) for module in self.model.modules() if isinstance(module, FusedMoE)
+      )
+    except ImportError:
+      pass
+    methods.extend(self._extra_breakable_methods)
+    return methods
+
+  @contextmanager
+  def _install_eager_breaks(self) -> Iterator[None]:
+    originals: list[tuple[Any, str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    try:
+      for spec in self._default_breakable_methods():
+        key = (id(spec.owner), spec.method_name)
+        if key in seen:
+          continue
+        seen.add(key)
+        original = getattr(spec.owner, spec.method_name)
+        originals.append((spec.owner, spec.method_name, original))
+        setattr(
+          spec.owner,
+          spec.method_name,
+          eager_on_graph(enable=True)(original),
+        )
+      yield
+    finally:
+      for owner, method_name, original in reversed(originals):
+        setattr(owner, method_name, original)
+
+  def _capture_bucket(self, bucket: int, ForwardBatch: Any, ForwardMode: Any) -> None:
     device = self.device
-    nseq = 2  # 捕获用 2 个 dummy seq（1 actual + 1 dummy padding）
-    # 静态 buffer
+    capacity_nseq = self.max_nseq
+
     input_ids = torch.zeros(bucket, dtype=torch.int64, device=device)
     positions = torch.zeros(bucket, dtype=torch.int64, device=device)
-    # out_cache_loc：actual 用 page 0 slot，dummy 也用 page 0（保留页，覆盖无害）
     out_cache_loc = torch.zeros(bucket, dtype=torch.int64, device=device)
-    seq_lens = torch.full((nseq,), bucket, dtype=torch.int64, device=device)
-    extend_seq_lens = torch.tensor([1, bucket - 1], dtype=torch.int64, device=device)
-    extend_prefix_lens = torch.zeros(nseq, dtype=torch.int64, device=device)
-    req_pool_indices = torch.zeros(nseq, dtype=torch.int64, device=device)
+    seq_lens = torch.zeros(capacity_nseq, dtype=torch.int64, device=device)
+    seq_lens[0] = bucket
+    extend_seq_lens = torch.zeros(capacity_nseq, dtype=torch.int64, device=device)
+    extend_seq_lens[0] = bucket
+    extend_prefix_lens = torch.zeros(capacity_nseq, dtype=torch.int64, device=device)
+    req_pool_indices = torch.zeros(capacity_nseq, dtype=torch.int64, device=device)
+    # The model indexes this fixed-address tensor inside the final graph
+    # segment.  Its contents, not its address/shape, change at replay.
+    last_token_indices = torch.zeros(capacity_nseq, dtype=torch.int64, device=device)
 
-    fb = ForwardBatch(
+    graph_batch = ForwardBatch(
       forward_mode=ForwardMode.EXTEND,
-      batch_size=nseq,
+      batch_size=capacity_nseq,
       input_ids=input_ids,
       positions=positions,
       req_pool_indices=req_pool_indices,
@@ -168,38 +189,60 @@ class PiecewiseCudaGraphRunner:
       seq_lens_int32=seq_lens.to(torch.int32),
       all_seqs=None,
       attn_backend=self.attn_backend,
+      last_token_indices=last_token_indices,
     )
-    fb.extend_seq_lens = extend_seq_lens
-    fb.extend_prefix_lens = extend_prefix_lens
-    fb.extend_seq_lens_cpu = extend_seq_lens.tolist()
-    fb.extend_prefix_lens_cpu = extend_prefix_lens.tolist()
-    fb.max_seq_len = bucket
-    fb.positions = positions
+    graph_batch.extend_seq_lens = extend_seq_lens
+    graph_batch.extend_prefix_lens = extend_prefix_lens
+    graph_batch.extend_seq_lens_cpu = [bucket] + [0] * (capacity_nseq - 1)
+    graph_batch.extend_prefix_lens_cpu = [0] * capacity_nseq
+    graph_batch.max_seq_len = bucket
 
-    # 让 attn backend 建立 extend 的 cuda-graph metadata（静态 cu_seqlens 等）。
     self.attn_backend.init_extend_cuda_graph_metadata(
-      forward_batch=fb,
+      forward_batch=graph_batch,
       bucket=bucket,
-      max_nseq=self.max_nseq,
+      max_nseq=capacity_nseq,
     )
+    attn_metadata = self.attn_backend.forward_metadata
 
-    output_logits = torch.empty(
-      (bucket, self.vocab_size), dtype=self.dtype, device=device
-    )
-
-    # warmup
+    # Warm up kernels/JIT outside capture.  last_token_indices makes the model
+    # return a fixed [capacity_nseq, vocab] tensor for every bucket.
     torch.cuda.synchronize()
     with torch.no_grad():
-      out = self.model.forward(input_ids, positions, fb, return_hidden_states=False)
+      warmup_output = self.model.forward(
+        input_ids,
+        positions,
+        graph_batch,
+        return_hidden_states=False,
+      )
     torch.cuda.synchronize()
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-      out = self.model.forward(input_ids, positions, fb, return_hidden_states=False)
-      output_logits.copy_(out.logits)
+    output_logits = torch.empty_like(warmup_output.logits)
+    graph = BreakableCUDAGraph()
+    capture_stream = torch.cuda.Stream(device=torch.device(device))
+    capture_stream.wait_stream(torch.cuda.current_stream())
 
+    with (
+      torch.no_grad(),
+      self._install_eager_breaks(),
+      BreakableCUDAGraphCapture(
+        graph,
+        pool=self._graph_pool,
+        stream=capture_stream,
+      ),
+    ):
+      output = self.model.forward(
+        input_ids,
+        positions,
+        graph_batch,
+        return_hidden_states=False,
+      )
+      output_logits.copy_(output.logits)
+
+    torch.cuda.current_stream().wait_stream(capture_stream)
     self.graphs[bucket] = {
       "graph": graph,
+      "graph_batch": graph_batch,
+      "attn_metadata": attn_metadata,
       "input_ids": input_ids,
       "positions": positions,
       "out_cache_loc": out_cache_loc,
@@ -207,53 +250,71 @@ class PiecewiseCudaGraphRunner:
       "extend_seq_lens": extend_seq_lens,
       "extend_prefix_lens": extend_prefix_lens,
       "req_pool_indices": req_pool_indices,
+      "last_token_indices": last_token_indices,
       "output_logits": output_logits,
+      # Retain the stream wrapper for the lifetime of its captured graphs.
+      "capture_stream": capture_stream,
     }
-    logger.debug(f"PiecewiseCudaGraph captured bucket={bucket}")
+    logger.debug(
+      "BreakableCudaGraph captured bucket=%s with %s segments and %s eager breaks",
+      bucket,
+      len(graph.segments),
+      len(graph.breakable_fns),
+    )
 
-  # ------------------------------------------------------------------
-  # replay
-  # ------------------------------------------------------------------
-  def replay(self, forward_batch) -> Any:
-    """prefill replay。返回 BaseModelOutput（logits 已取 [:actual_tokens]）。"""
+  def replay(self, forward_batch: Any) -> Any:
+    """Replay a supported prefill batch, or return ``None`` for eager fallback."""
     from miniinfer.models.base import BaseModelOutput
 
-    # 仅支持无 prefix-cache 命中的 prefill（q/k/v = extend tokens）。
     if forward_batch.extend_prefix_lens_cpu and any(
-      p > 0 for p in forward_batch.extend_prefix_lens_cpu
+      prefix > 0 for prefix in forward_batch.extend_prefix_lens_cpu
     ):
-      return None  # 命中 prefix cache，回落 eager
+      return None
 
     total_tokens = forward_batch.input_ids.shape[0]
     bucket = self._bucket_for(total_tokens)
-    if bucket is None:
-      return None  # 超最大 bucket，回落 eager
+    if bucket is None or forward_batch.batch_size > self.max_nseq:
+      return None
 
-    g = self.graphs[bucket]
-    nseq = forward_batch.batch_size
-    actual = total_tokens
+    captured = self.graphs[bucket]
+    actual_nseq = forward_batch.batch_size
 
-    # 1. 拷贝 actual token 数据到静态 buffer
-    g["input_ids"][:actual].copy_(forward_batch.input_ids)
-    g["positions"][:actual].copy_(forward_batch.positions)
-    g["out_cache_loc"][:actual].copy_(forward_batch.out_cache_loc)
-    # dummy padding token（[actual:bucket]）→ page 0（保留页），input_ids=0
-    if actual < bucket:
-      g["input_ids"][actual:].zero_()
-      g["out_cache_loc"][actual:].zero_()
-      # dummy positions 用 0（不参与实际 attention 结果，会被丢弃）
-      g["positions"][actual:].zero_()
+    captured["input_ids"][:total_tokens].copy_(forward_batch.input_ids)
+    captured["positions"][:total_tokens].copy_(forward_batch.positions)
+    captured["out_cache_loc"][:total_tokens].copy_(forward_batch.out_cache_loc)
+    if total_tokens < bucket:
+      captured["input_ids"][total_tokens:].zero_()
+      captured["positions"][total_tokens:].zero_()
+      # Page/slot zero is reserved and safe for dummy KV writes.
+      captured["out_cache_loc"][total_tokens:].zero_()
 
-    # 2. 更新 attn extend cuda-graph metadata（actual seqs + 1 dummy padding seq）
+    source_last_indices = getattr(forward_batch, "last_token_indices", None)
+    if source_last_indices is None:
+      last_indices = []
+      offset = 0
+      for length in forward_batch.extend_seq_lens_cpu or []:
+        offset += int(length)
+        last_indices.append(max(offset - 1, 0))
+      source_last_indices = torch.as_tensor(
+        last_indices,
+        dtype=torch.int64,
+        device=self.device,
+      )
+    captured["last_token_indices"][:actual_nseq].copy_(source_last_indices[:actual_nseq])
+    captured["last_token_indices"][actual_nseq:].zero_()
+
+    # The backend is shared by all buckets, so select this bucket's stable
+    # metadata object before its saved eager attention functions run.
+    self.attn_backend.forward_metadata = captured["attn_metadata"]
     self.attn_backend.update_extend_cuda_graph_metadata(
       forward_batch=forward_batch,
       bucket=bucket,
-      static_buffers=g,
+      static_buffers=captured,
     )
 
-    # 3. replay
-    g["graph"].replay()
-
-    # 4. 取 actual 部分
-    logits = g["output_logits"][:actual].clone()
+    captured["graph"].replay()
+    logits = captured["output_logits"][:actual_nseq].clone()
     return BaseModelOutput(logits=logits, last_hidden_state=None, hidden_states=None)
+
+
+__all__ = ["BreakableMethod", "PiecewiseCudaGraphRunner"]

@@ -90,12 +90,12 @@ class FlashInferBackend(AttentionBackend):
 
     num_pages_max = (max_seq_len + self.page_size - 1) // self.page_size
 
-    # raw_page_table: [batch, max_seq_len] 的 **token** 索引（每 token 一个 KV slot）。
-    raw_page_table = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len)
-
-    # FlashInfer 的 paged_kv_indices 要 **page** 索引（每页 1 个），不是 token 索引。
-    # 取每页起始 token（每隔 page_size 列）再 // page_size 得到 page 索引。
-    page_table = raw_page_table[:, :: self.page_size] // self.page_size  # [batch, max_num_pages]
+    page_table = forward_batch.native_block_table
+    if not isinstance(page_table, torch.Tensor):
+      # Python scheduler stores a token-width request table; native packets
+      # already carry page IDs and skip that expansion entirely.
+      raw_page_table = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len)
+      page_table = raw_page_table[:, :: self.page_size] // self.page_size
 
     # num_pages per request
     num_pages = (seq_lens + self.page_size - 1) // self.page_size  # [batch]

@@ -80,7 +80,10 @@ class FlashAttention3Backend(AttentionBackend):
       metadata.cu_seqlen_k = torch.nn.functional.pad(
         torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32), (1, 0)
       )
-      metadata.page_table = self.kv_cache_mgr.get_page_table(forward_batch, metadata.max_seq_len_k)
+      metadata.page_table = forward_batch.native_block_table
+      if not isinstance(metadata.page_table, torch.Tensor):
+        metadata.page_table = self.kv_cache_mgr.get_page_table(
+          forward_batch, metadata.max_seq_len_k)
     else:
       metadata.cache_seqlens_int32 = seqlens_int32
       # Use precomputed max_seq_len from CPU to avoid GPU sync
@@ -103,7 +106,10 @@ class FlashAttention3Backend(AttentionBackend):
       metadata.cu_seqlens_k = torch.nn.functional.pad(
         torch.cumsum(seqlens_int32, dim=0, dtype=torch.int32), (1, 0)
       )
-      metadata.page_table = self.kv_cache_mgr.get_page_table(forward_batch, metadata.max_seq_len_k)
+      metadata.page_table = forward_batch.native_block_table
+      if not isinstance(metadata.page_table, torch.Tensor):
+        metadata.page_table = self.kv_cache_mgr.get_page_table(
+          forward_batch, metadata.max_seq_len_k)
       if any(forward_batch.extend_prefix_lens_cpu):
         extend_seq_lens = forward_batch.extend_seq_lens
         metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
@@ -272,6 +278,8 @@ class FlashAttention2Backend(AttentionBackend):
     )
 
     def _build_block_table(max_seq_len_k: int) -> torch.Tensor:
+      if isinstance(forward_batch.native_block_table, torch.Tensor):
+        return forward_batch.native_block_table
       # RequestPool stores per-token KV indices (kv_loc). FlashAttention expects per-block indices.
       # Each sequence is laid out in pages of `page_size`, so the block id is kv_loc // page_size.
       kv_locs = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len_k)
@@ -367,12 +375,24 @@ class FlashAttention2Backend(AttentionBackend):
       self._eg_buffers = {}
     cu_q = torch.zeros(max_nseq + 2, dtype=torch.int32, device=device)
     cu_k = torch.zeros(max_nseq + 2, dtype=torch.int32, device=device)
-    self._eg_buffers[bucket] = {"cu_q": cu_q, "cu_k": cu_k}
-    self.forward_metadata = FlashAttention2Metadata()
-    self.forward_metadata.cu_seqlens_q = cu_q
-    self.forward_metadata.cu_seqlens_k = cu_k
-    self.forward_metadata.max_seq_len_q = bucket
-    self.forward_metadata.max_seq_len_k = bucket
+    # Capture uses one real sequence followed by one padding sequence.  The
+    # remaining entries describe zero-length sequences and keep the tensor
+    # shape/address fixed for replay batches with different request counts.
+    cu_q[1] = 1
+    cu_q[2:].fill_(bucket)
+    cu_k.copy_(cu_q)
+
+    metadata = FlashAttention2Metadata()
+    metadata.cu_seqlens_q = cu_q
+    metadata.cu_seqlens_k = cu_k
+    metadata.max_seq_len_q = bucket
+    metadata.max_seq_len_k = bucket
+    self._eg_buffers[bucket] = {
+      "cu_q": cu_q,
+      "cu_k": cu_k,
+      "metadata": metadata,
+    }
+    self.forward_metadata = metadata
 
   def update_extend_cuda_graph_metadata(self, forward_batch, bucket: int, static_buffers) -> None:
     """replay 前更新本 bucket 的静态 cu_seqlens（actual seqs + 1 dummy padding seq）。
@@ -384,11 +404,25 @@ class FlashAttention2Backend(AttentionBackend):
     nseq = forward_batch.batch_size
     actual = forward_batch.input_ids.shape[0]
     ext = list(forward_batch.extend_seq_lens_cpu) + [bucket - actual]
-    ext_t = torch.tensor(ext, dtype=torch.int32, device=self.kv_cache_mgr.device)
-    cu = torch.zeros(nseq + 2, dtype=torch.int32, device=self.kv_cache_mgr.device)
-    torch.cumsum(ext_t, dim=0, dtype=torch.int32, out=cu[1:])
-    bufs["cu_q"][: nseq + 2].copy_(cu)
-    bufs["cu_k"][: nseq + 2].copy_(cu)  # 无 prefix: K = extend tokens
+    ext_t = torch.as_tensor(
+      ext,
+      dtype=torch.int32,
+      device=self.kv_cache_mgr.device,
+    )
+    # Unused request slots are zero-length sequences represented by repeated
+    # final offsets.  Fill the tail first so replaying a smaller batch cannot
+    # leave stale offsets from a previous larger one.
+    cu_q = bufs["cu_q"]
+    cu_q.fill_(bucket)
+    cu_q[0] = 0
+    torch.cumsum(
+      ext_t,
+      dim=0,
+      dtype=torch.int32,
+      out=cu_q[1 : nseq + 2],
+    )
+    bufs["cu_k"].copy_(cu_q)  # 无 prefix: K = extend tokens
+    self.forward_metadata = bufs["metadata"]
 
   def forward_extend(
     self,

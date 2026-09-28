@@ -300,6 +300,7 @@ class LLMEngine:
         max_chunks_per_request=4,
         device="cuda",
         enable_overlap=enable_overlap,
+        overlap_depth=self.config.overlap_depth,
       )
 
     # 步骤 7: 预热 release path，避免第一次 drain_pending_releases() 触发

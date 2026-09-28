@@ -35,7 +35,7 @@ MiniInfer 是一个学习性质的大语言模型推理引擎，从零实现了�
 | 256 seq × 1024 out（decode-heavy） | KV 不足 | **17,369 tok/s** | 16,333 tok/s |
 | 256 seq × 256 out（短序列） | — | **10,552 tok/s** | 10,050 tok/s |
 
-> **decode-heavy 场景（长输出）MiniInfer 优化后反超 vLLM**；均衡负载的剩余差距在 prefill 阶段（eager，无 cuda graph），piecewise cuda graph 框架已就位待闭合。
+> **decode-heavy 场景（长输出）MiniInfer 优化后反超 vLLM**；prefill 已接入 opt-in Breakable CUDA Graph（`MINIINFER_PREFILL_CG=1`），动态 attention/MoE eager、其余区间 graph replay。
 
 ### 优化历程
 
@@ -76,7 +76,8 @@ MiniInfer 是一个学习性质的大语言模型推理引擎，从零实现了�
 | **OverlapExecutor** | `engine/overlap_executor.py` | SGLang 风格双 batch overlap（schedule_stream / forward_stream / copy_stream） |
 | **CudaGraphRunner** | `engine/cuda_graph_runner.py` | Decode CUDA Graph 捕获/重放（power-of-2 batch size） |
 | **MultiProcessEngine** | `engine/multi_process_engine.py` | 三进程 ZMQ 流水线（Tokenizer / EngineCore / Detokenizer） |
-| **PiecewiseCudaGraph** | `engine/piecewise_cuda_graph.py` | Prefill piecewise cuda graph 框架（MoE-extensible，v1 默认关闭） |
+| **BreakableCudaGraph** | `engine/breakable_cuda_graph.py` | CUDA Graph 分段 capture/replay，支持 eager breakable_fn 与 fork/join stream |
+| **PiecewiseCudaGraphRunner** | `engine/piecewise_cuda_graph.py` | Prefill token bucket + BCG 接入（opt-in，自动 eager fallback） |
 
 ### Attention Backend
 

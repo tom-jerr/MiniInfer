@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import importlib
 import os
-from typing import Iterable
+from collections.abc import Iterable
 
 from .config import EngineConfig, PretrainedConfig, Qwen2Config, Qwen3Config
 from .engine import (
+  BreakableCUDAGraph,
+  BreakableCUDAGraphCapture,
   CapturedGraph,
   ChatTemplateHandler,
   CudaGraphRunner,
   DecodeState,
+  EagerGraphBreak,
   FutureIndices,
   FutureMap,
   IncrementalBatchTokenizer,
@@ -22,6 +25,8 @@ from .engine import (
   OverlapExecutor,
   RequestOutput,
   StepOutput,
+  break_graph,
+  eager_on_graph,
 )
 from .kvcache import (
   IKVCacheStorage,
@@ -124,12 +129,15 @@ __all__ = [
   "BaseModelOutput",
   "BatchResult",
   "BatchType",
+  "BreakableCUDAGraph",
+  "BreakableCUDAGraphCapture",
   "CapturedGraph",
   "ChatTemplateHandler",
   "ChunkedReq",
   "CudaGraphRunner",
   "DecodeState",
   "DisabledTqdm",
+  "EagerGraphBreak",
   "EngineConfig",
   "FlashAttention2Backend",
   "FlashAttention2Metadata",
@@ -182,12 +190,14 @@ __all__ = [
   "VocabEmbedding",
   "WeightLoaderMixin",
   "apply_activation",
+  "break_graph",
   "calc_max_total_tokens",
   "causal_mask",
   "clamp_position",
   "compute_positions_extend",
   "dequantize_linear",
   "eager_import_packages",
+  "eager_on_graph",
   "get_activation",
   "get_attention",
   "linear",

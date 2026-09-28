@@ -298,8 +298,13 @@ class Qwen3MoeForCausalLM(nn.Module, WeightLoaderMixin):
     # EXTEND 模式下只取每个序列最后一个 token 的 hidden state 做 lm_head，节省显存
     hidden_states_for_logits = hidden_states
     if forward_batch.forward_mode.is_extend():
+      static_last_token_indices = getattr(forward_batch, "last_token_indices", None)
       extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None) or []
-      if extend_lens:
+      if static_last_token_indices is not None and hidden_states.dim() == 2:
+        hidden_states_for_logits = hidden_states.index_select(
+          0, static_last_token_indices
+        )
+      elif extend_lens:
         if hidden_states.dim() == 2:
           last_token_indices = []
           cumsum = 0

@@ -43,6 +43,7 @@ class OverlapBatchRecord:
   compute_done_event: Optional[torch.cuda.Event] = None
   sample_done_event: Optional[torch.cuda.Event] = None
   copy_done_event: Optional[torch.cuda.Event] = None
+  d2h_slot: Optional[int] = None
 
 
 class OverlapExecutor:
@@ -99,6 +100,7 @@ class OverlapExecutor:
     max_chunks_per_request: int = 4,
     device: str = "cuda",
     enable_overlap: bool = True,
+    overlap_depth: int = 1,
   ):
     """
     初始化 OverlapExecutor
@@ -109,6 +111,9 @@ class OverlapExecutor:
         device: GPU 设备
         enable_overlap: 是否启用 overlap（可用于 A/B 测试）
     """
+    if overlap_depth < 1:
+      raise ValueError("overlap_depth must be at least 1")
+    self.overlap_depth = overlap_depth
     self.device = device
     self.enable_overlap = enable_overlap and torch.cuda.is_available()
 
@@ -125,9 +130,12 @@ class OverlapExecutor:
 
       # Pinned CPU buffer for async D2H copy of next_token_ids
       # 使用 pinned memory 实现真正的异步 copy
-      self.cpu_next_token_ids_buf = torch.empty(
-        (max_running_requests,), dtype=torch.int64, pin_memory=True
-      )
+      self._d2h_buffers = [
+        torch.empty((max_running_requests,), dtype=torch.int64, pin_memory=True)
+        for _ in range(overlap_depth + 1)
+      ]
+      self._d2h_owners = [None] * len(self._d2h_buffers)
+      self._d2h_next = 0
 
       # FutureMap: 循环 buffer 存储异步结果
       self.future_map = FutureMap(
@@ -139,11 +147,6 @@ class OverlapExecutor:
       # Result queue: 存储待处理的 (batch_record)
       self.result_queue: Deque[OverlapBatchRecord] = deque()
 
-      # 双 buffer 保持 batch 引用存活
-      # 防止 tensor 在 GPU 计算完成前被 Python GC 释放
-      self.batch_record_buf = [None, None]
-      self.batch_record_idx = 0
-
       logger.info(
         f"OverlapExecutor initialized with overlap enabled, "
         f"max_running_requests={max_running_requests}"
@@ -153,10 +156,10 @@ class OverlapExecutor:
       self.copy_stream = None
       self.schedule_stream = None
       self.future_map = None
-      self.cpu_next_token_ids_buf = None
+      self._d2h_buffers = []
+      self._d2h_owners = []
+      self._d2h_next = 0
       self.result_queue = deque()
-      self.batch_record_buf = [None, None]
-      self.batch_record_idx = 0
       logger.info("OverlapExecutor initialized with overlap disabled")
 
     # 追踪上一步分配的 future_indices，用于下一步 decode batch 的 placeholder
@@ -375,37 +378,52 @@ class OverlapExecutor:
 
     bs = len(record.batch.reqs)
 
-    # Launch sampling (and store to FutureMap) on forward_stream.
-    with torch.cuda.stream(self.forward_stream):
-      # Ensure any sampling metadata transfers (e.g., vocab_mask) on schedule_stream complete.
-      self.forward_stream.wait_stream(self.schedule_stream)
-      if record.compute_done_event is not None:
-        self.forward_stream.wait_event(record.compute_done_event)
+    # Reserve before launching sampling so backpressure cannot leave a future
+    # token written on the GPU without a corresponding queued CPU result.
+    d2h_slot = None
+    for delta in range(len(self._d2h_buffers)):
+      candidate = (self._d2h_next + delta) % len(self._d2h_buffers)
+      if self._d2h_owners[candidate] is None:
+        d2h_slot = candidate
+        break
+    if d2h_slot is None:
+      raise BufferError("overlap D2H staging ring is full; process a pending batch")
+    self._d2h_owners[d2h_slot] = record
+    self._d2h_next = (d2h_slot + 1) % len(self._d2h_buffers)
 
-      logits = None if record.batch_result is None else record.batch_result.logits
-      if logits is None:
-        raise RuntimeError("run_sample_async called without logits (did run_forward_async run?)")
+    try:
+      # Launch sampling (and store to FutureMap) on forward_stream.
+      with torch.cuda.stream(self.forward_stream):
+        self.forward_stream.wait_stream(self.schedule_stream)
+        if record.compute_done_event is not None:
+          self.forward_stream.wait_event(record.compute_done_event)
 
-      next_tokens = model_runner.sample(logits, record.forward_batch, vocab_mask=vocab_mask)
-      self.future_map.store_to_map(record.future_indices, next_tokens)
-      sample_done_event = torch.cuda.Event()
-      sample_done_event.record(self.forward_stream)
+        logits = None if record.batch_result is None else record.batch_result.logits
+        if logits is None:
+          raise RuntimeError("run_sample_async called without logits (did run_forward_async run?)")
 
-    # Async copy next_token_ids to CPU pinned memory on copy_stream.
-    with torch.cuda.stream(self.copy_stream):
-      self.copy_stream.wait_event(sample_done_event)
-      cpu_next_tokens = self.cpu_next_token_ids_buf[:bs].copy_(next_tokens, non_blocking=True)
-      copy_done_event = torch.cuda.Event()
-      copy_done_event.record(self.copy_stream)
+        next_tokens = model_runner.sample(logits, record.forward_batch, vocab_mask=vocab_mask)
+        self.future_map.store_to_map(record.future_indices, next_tokens)
+        sample_done_event = torch.cuda.Event()
+        sample_done_event.record(self.forward_stream)
+
+      # Async copy next_token_ids to CPU pinned memory on copy_stream.
+      with torch.cuda.stream(self.copy_stream):
+        self.copy_stream.wait_event(sample_done_event)
+        cpu_next_tokens = self._d2h_buffers[d2h_slot][:bs].copy_(next_tokens, non_blocking=True)
+        copy_done_event = torch.cuda.Event()
+        copy_done_event.record(self.copy_stream)
+    except BaseException:
+      # A failed copy may still be in flight. Keep its pinned source alive.
+      self.copy_stream.synchronize()
+      self._d2h_owners[d2h_slot] = None
+      raise
 
     # Update record and enqueue for CPU post-processing.
     record.sample_done_event = sample_done_event
     record.copy_done_event = copy_done_event
+    record.d2h_slot = d2h_slot
     record.batch_result = BatchResult(logits=logits, next_token_ids=cpu_next_tokens)
-
-    # 保持引用存活
-    self.batch_record_buf[self.batch_record_idx] = record
-    self.batch_record_idx = (self.batch_record_idx + 1) % 2
 
     # 加入待处理队列
     self.result_queue.append(record)
@@ -441,6 +459,11 @@ class OverlapExecutor:
     # 因为下一个 batch 可能覆盖 pinned buffer
     if record.batch_result.next_token_ids is not None:
       record.batch_result.next_token_ids = record.batch_result.next_token_ids.clone()
+    if record.d2h_slot is not None:
+      if self._d2h_owners[record.d2h_slot] is not record:
+        raise RuntimeError("overlap D2H slot ownership changed before copy completion")
+      self._d2h_owners[record.d2h_slot] = None
+      record.d2h_slot = None
 
     return record
 
@@ -477,6 +500,9 @@ class OverlapExecutor:
       record = self.result_queue.popleft()
       if record.copy_done_event is not None:
         record.copy_done_event.synchronize()
+      if record.d2h_slot is not None:
+        self._d2h_owners[record.d2h_slot] = None
+        record.d2h_slot = None
 
   def has_pending(self) -> bool:
     """检查是否有待处理的 batch"""
@@ -512,8 +538,7 @@ class OverlapExecutor:
 
   def reset(self) -> None:
     """重置执行器状态"""
-    self.result_queue.clear()
-    self.batch_record_buf = [None, None]
-    self.batch_record_idx = 0
+    self.process_pending_sync()
+    self._d2h_next = 0
     if self.future_map is not None:
       self.future_map.reset()

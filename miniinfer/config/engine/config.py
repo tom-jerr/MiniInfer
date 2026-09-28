@@ -58,6 +58,9 @@ class EngineConfig:
   # 是否启用双 Batch 交替执行 (overlap scheduling)
   # 启用后 GPU 执行当前 batch 时 CPU 并行处理上一 batch
   enable_overlap: bool = True
+  # Staging ring uses overlap_depth + 1 slots.  Keep the engine at depth 1
+  # until a deeper scheduler dependency chain has been implemented and profiled.
+  overlap_depth: int = 1
 
   # 别名支持（兼容旧配置）
   @property
@@ -70,6 +73,8 @@ class EngineConfig:
     return self.gpu_memory_utilization
 
   def __post_init__(self):
+    if self.overlap_depth != 1:
+      raise ValueError("the engine currently supports only overlap_depth=1")
     # 加载 HuggingFace 配置
     self.hf_config = AutoConfig.from_pretrained(self.model_path)
 

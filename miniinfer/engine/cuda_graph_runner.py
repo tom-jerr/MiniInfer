@@ -15,23 +15,23 @@ Usage:
 
 from __future__ import annotations
 
-from miniinfer.utils import get_logger
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn as nn
+
+from miniinfer.utils import get_logger
 from miniinfer.utils.profiler_utils import profile_methods
 
 if TYPE_CHECKING:
-  from miniinfer.models.fused_qwen2 import Qwen2ForCausalLM
+  from miniinfer.kvcache.kv_cache_manager import KVCacheManager
   from miniinfer.layers.attention_backend.flashattention_backend import (
     FlashAttention2Backend,
   )
-  from miniinfer.kvcache.kv_cache_manager import KVCacheManager
-  from miniinfer.scheduler.scheduler_batch import ForwardBatch
   from miniinfer.models.base import BaseModelOutput
+  from miniinfer.models.fused_qwen2 import Qwen2ForCausalLM
+  from miniinfer.scheduler.scheduler_batch import ForwardBatch
 
 
 logger = get_logger(__name__)
@@ -55,6 +55,10 @@ class CapturedGraph:
   seq_lens_int64: torch.Tensor = None  # [batch_size]
   # ForwardBatch used during graph capture (reused during replay)
   graph_batch: Any = None
+  # Backend metadata object whose tensor addresses were used by this graph.
+  # The backend is shared with prefill BCG, so replay must restore this object
+  # before applying decode metadata updates.
+  attn_metadata: Any = None
 
 
 @profile_methods("CudaGraphRunner")
@@ -69,9 +73,9 @@ class CudaGraphRunner:
 
   def __init__(
     self,
-    model: "Qwen2ForCausalLM",
-    attn_backend: "FlashAttention2Backend",
-    kv_cache_mgr: "KVCacheManager",
+    model: Qwen2ForCausalLM,
+    attn_backend: FlashAttention2Backend,
+    kv_cache_mgr: KVCacheManager,
     max_batch_size: int = 256,
     max_context_len: int = 4096,
     page_size: int = 256,
@@ -107,7 +111,7 @@ class CudaGraphRunner:
     self.max_blocks_per_seq = math.ceil(max_context_len / page_size)
 
     # Storage for captured graphs: {batch_size: CapturedGraph}
-    self.graphs: Dict[int, CapturedGraph] = {}
+    self.graphs: dict[int, CapturedGraph] = {}
 
     # Generate list of batch sizes to capture (powers of 2)
     self.capture_batch_sizes = self._get_capture_batch_sizes()
@@ -118,7 +122,7 @@ class CudaGraphRunner:
       f"max_blocks_per_seq={self.max_blocks_per_seq}"
     )
 
-  def _get_capture_batch_sizes(self) -> List[int]:
+  def _get_capture_batch_sizes(self) -> list[int]:
     """Get list of power-of-2 batch sizes to capture."""
     sizes = []
     bs = 1
@@ -206,6 +210,7 @@ class CudaGraphRunner:
       cache_seqlens=captured.cache_seqlens,
       max_seq_len_k=max_seq_len_k,
     )
+    captured.attn_metadata = self.attn_backend.forward_metadata
 
     # Warm up run (required before graph capture)
     torch.cuda.synchronize()
@@ -286,7 +291,7 @@ class CudaGraphRunner:
     torch.cuda.synchronize()
     logger.info(f"CUDA graph warmup complete. Captured {len(self.graphs)} graphs.")
 
-  def replay(self, forward_batch: "ForwardBatch") -> "BaseModelOutput":
+  def replay(self, forward_batch: ForwardBatch) -> BaseModelOutput:
     """
     Execute decode using a pre-captured CUDA graph.
 
@@ -332,11 +337,12 @@ class CudaGraphRunner:
             "(forward_batch.max_seq_len / forward_batch.seq_lens_cpu / forward_batch.all_seqs). "
             "Refusing to fall back to CUDA `.item()` which would sync and break overlap."
           )
-    actual_block_table = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len_k)
-    # Convert to block indices
-    actual_blocks = (actual_block_table[:, :: self.page_size].contiguous() // self.page_size).to(
-      torch.int32
-    )
+    actual_blocks = forward_batch.native_block_table
+    if actual_blocks is None:
+      actual_block_table = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len_k)
+      actual_blocks = (
+        actual_block_table[:, :: self.page_size].contiguous() // self.page_size
+      ).to(torch.int32)
 
     # Copy actual data into static buffers
     captured.input_ids[:actual_bs].copy_(forward_batch.input_ids)
@@ -355,6 +361,8 @@ class CudaGraphRunner:
     # Copy block table (may have fewer columns than max)
     num_blocks = actual_blocks.shape[1]
     captured.block_table[:actual_bs, :num_blocks].copy_(actual_blocks)
+    if num_blocks < captured.block_table.shape[1]:
+      captured.block_table[:actual_bs, num_blocks:].zero_()
 
     # Pad remaining slots if needed
     if actual_bs < padded_bs:
@@ -369,6 +377,7 @@ class CudaGraphRunner:
 
     # Update metadata for attention backend with actual max_seq_len_k
     # Use the precomputed max_seq_len_k to avoid GPU sync
+    self.attn_backend.forward_metadata = captured.attn_metadata
     self.attn_backend.update_cuda_graph_metadata(
       cache_seqlens=captured.cache_seqlens,
       max_seq_len_k=max_seq_len_k,

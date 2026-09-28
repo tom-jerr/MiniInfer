@@ -252,6 +252,9 @@ class ForwardBatch:
   # The indices of output tokens in the token_to_kv_pool
   out_cache_loc: torch.Tensor = None
   attn_backend: AttentionBackend = None
+  # Native scheduler path: dense page IDs, [batch, max_pages].  Attention
+  # consumes these directly instead of expanding a token-width request table.
+  native_block_table: Optional[torch.Tensor] = None
   # sequences that participate in this forward step (for sampling metadata)
   all_seqs: List[Req] = None
 

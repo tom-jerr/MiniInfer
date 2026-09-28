@@ -13,6 +13,7 @@ from .interface import (
   IPrefixCache,
 )
 from .memory_pool import MHAKVCacheStorage, PagedTokenAllocator, RequestPool
+from .unified_pool import CacheComponentSpec, UnifiedKVCachePool
 from .radix_cache import RadixCache
 from miniinfer.scheduler.scheduler_batch import ScheduledBatch, Req, ForwardMode, ForwardBatch
 
@@ -100,6 +101,13 @@ class KVCacheManager:
     logger.info("Pinned memory buffer pool initialized successfully")
 
     # 初始化物理存储
+    self.unified_pool = UnifiedKVCachePool([
+      CacheComponentSpec(
+        name="full", kind="full", num_layers=num_layers,
+        num_slots=size + page_size, dtype=dtype,
+        num_heads=num_heads, head_dim=head_dim,
+      )
+    ], device=device)
     self.storage: IKVCacheStorage = MHAKVCacheStorage(
       size=size,
       page_size=page_size,
@@ -108,6 +116,7 @@ class KVCacheManager:
       head_dim=head_dim,
       dtype=dtype,
       device=device,
+      buffers=self.unified_pool.kv_buffers("full"),
     )
 
     # 初始化 Token 分配器

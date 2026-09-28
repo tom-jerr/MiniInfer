@@ -10,6 +10,7 @@ requires-python = ">=3.10,<3.13"
 readme = "README.md"
 license = "MIT"
 dependencies = [
+    "apache-tvm-ffi>=0.1.13",
     "torch>=2.6.0",
     "triton>=3.0.0",
     "transformers>=4.51.0",
@@ -29,6 +30,10 @@ addopts = ["--import-mode=importlib"]
 pythonpath = "."
 
 [tool.setuptools.packages.find]
-where = ["miniinfer"]
+where = ["."]
+include = ["miniinfer*", "kernels*"]
+[tool.setuptools.package-data]
+"kernels" = ["lib/*.so"]
+"miniinfer.scheduler" = ["lib/*.so"]
 #[tool.uv.extra-build-dependencies]
 #flash-attn = ["torch"]

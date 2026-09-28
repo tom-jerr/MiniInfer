@@ -6,6 +6,7 @@ from miniinfer.utils import get_logger
 from .interface import IKVCacheStorage, ITokenAllocator, IRequestPool
 import triton
 import triton.language as tl
+from kernels import store_kv_cache
 
 logger = get_logger(__name__)
 GB = 1024 * 1024 * 1024
@@ -25,6 +26,7 @@ class MHAKVCacheStorage(IKVCacheStorage):
     head_dim: int,
     dtype: torch.dtype,
     device: str,
+    buffers: Optional[Tuple[List[torch.Tensor], List[torch.Tensor]]] = None,
   ):
     self.size = size
     self.page_size = page_size
@@ -33,14 +35,27 @@ class MHAKVCacheStorage(IKVCacheStorage):
 
     # 分配 K, V buffer
     # Shape: [max_tokens + 1, num_heads, head_dim]  (位置0保留)
-    self.k_buffer = [
-      torch.zeros((size + self.page_size, num_heads, head_dim), dtype=dtype, device=device)
-      for _ in range(num_layers)
-    ]
-    self.v_buffer = [
-      torch.zeros((size + self.page_size, num_heads, head_dim), dtype=dtype, device=device)
-      for _ in range(num_layers)
-    ]
+    if buffers is None:
+      self.k_buffer = [
+        torch.zeros((size + self.page_size, num_heads, head_dim), dtype=dtype, device=device)
+        for _ in range(num_layers)
+      ]
+      self.v_buffer = [
+        torch.zeros((size + self.page_size, num_heads, head_dim), dtype=dtype, device=device)
+        for _ in range(num_layers)
+      ]
+    else:
+      self.k_buffer, self.v_buffer = buffers
+      expected_shape = (size + page_size, num_heads, head_dim)
+      expected_device = torch.device(device)
+      all_buffers = self.k_buffer + self.v_buffer
+      if len(self.k_buffer) != num_layers or len(self.v_buffer) != num_layers or any(
+        buffer.shape != expected_shape or buffer.dtype != dtype or
+        buffer.device.type != expected_device.type or
+        (expected_device.index is not None and buffer.device.index != expected_device.index)
+        for buffer in all_buffers
+      ):
+        raise ValueError("unified pool KV views do not match storage geometry")
 
   def get_kv_buffer(self, layer_id: int):
     return self.k_buffer[layer_id], self.v_buffer[layer_id]
@@ -52,8 +67,17 @@ class MHAKVCacheStorage(IKVCacheStorage):
     cache_k: torch.Tensor,
     cache_v: torch.Tensor,
   ):
-    self.k_buffer[layer_id][loc] = cache_k
-    self.v_buffer[layer_id][loc] = cache_v
+    if self.k_buffer[layer_id].is_cuda:
+      store_kv_cache(
+        self.k_buffer[layer_id],
+        self.v_buffer[layer_id],
+        loc,
+        cache_k,
+        cache_v,
+      )
+    else:
+      self.k_buffer[layer_id][loc] = cache_k
+      self.v_buffer[layer_id][loc] = cache_v
 
   def get_kv_size_bytes(self) -> int:
     """获取 KV cache 占用的字节数"""

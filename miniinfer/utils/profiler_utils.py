@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import functools
 import os
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable
+from typing import Any
+
+import torch
 
 try:
   from torch.profiler import record_function
-except Exception:  # pragma: no cover - fallback for environments without torch.profiler
+except ImportError:  # pragma: no cover - fallback for environments without torch.profiler
   record_function = None
 
 
 def _is_stage_profile_enabled() -> bool:
-  value = os.getenv("MINIINFER_PROFILE_STAGES", "1").strip().lower()
+  value = os.getenv("MINIINFER_PROFILE_STAGES", "0").strip().lower()
+  return value not in {"0", "false", "off", "no"}
+
+
+def _is_nvtx_enabled() -> bool:
+  value = os.getenv("MINIINFER_NVTX", "0").strip().lower()
   return value not in {"0", "false", "off", "no"}
 
 
@@ -26,9 +34,22 @@ def _record_scope(name: str):
 
 @contextmanager
 def stage(name: str):
-  """Create a named stage range visible in torch profiler traces."""
+  """Create matching torch-profiler and optional NVTX ranges.
+
+  ``MINIINFER_PROFILE_STAGES=1`` enables ``record_function`` ranges for
+  ``torch.profiler``. ``MINIINFER_NVTX=1`` additionally emits NVTX ranges for
+  Nsight Systems/Compute. Both are disabled by default to keep serving hot
+  paths free of annotation overhead.
+  """
+  nvtx_active = _is_nvtx_enabled() and torch.cuda.is_available()
   with _record_scope(name):
-    yield
+    if nvtx_active:
+      torch.cuda.nvtx.range_push(name)
+    try:
+      yield
+    finally:
+      if nvtx_active:
+        torch.cuda.nvtx.range_pop()
 
 
 def _wrap_with_stage(func: Callable[..., Any], stage_name: str):

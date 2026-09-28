@@ -7,14 +7,12 @@ Qwen3 模型实现（融合 QKV/Gate-Up 投影）
 3. QK-Norm: 在 RoPE 之前对 Q/K 进行 per-head RMSNorm
 """
 
-from typing import Dict, Optional
 
-from miniinfer.scheduler.scheduler_batch import ForwardBatch
-
-from .base import BaseModelOutput
 import torch
-import torch.nn as nn
+from torch import nn
+
 from kernels.triton.silu_mul import SiluAndMul
+from miniinfer.config.model.qwen3 import Qwen3Config
 from miniinfer.layers import (
   AttentionImpl,
   LMHead,
@@ -22,8 +20,11 @@ from miniinfer.layers import (
   RotaryEmbedding,
   VocabEmbedding,
 )
-from miniinfer.config.model.qwen3 import Qwen3Config
 from miniinfer.loader.weight import WeightLoaderMixin
+from miniinfer.scheduler.scheduler_batch import ForwardBatch
+from miniinfer.utils.profiler_utils import stage
+
+from .base import BaseModelOutput
 
 
 class Qwen3Attention(nn.Module, WeightLoaderMixin):
@@ -74,7 +75,7 @@ class Qwen3Attention(nn.Module, WeightLoaderMixin):
       layer_id=layer_id,
     )
 
-  def load_weights(self, state_dict: Dict[str, torch.Tensor], prefix: str, device, dtype):
+  def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     qkv_w_key = f"{prefix}.qkv_proj.weight"
     o_w_key = f"{prefix}.o_proj.weight"
 
@@ -92,19 +93,24 @@ class Qwen3Attention(nn.Module, WeightLoaderMixin):
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
   ) -> torch.Tensor:
-    qkv = self.qkv_proj(hidden_states)
-    q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+    with stage("model::attention.qkv_proj"):
+      qkv = self.qkv_proj(hidden_states)
+      q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
     # QK-Norm: reshape 到 per-head 后做 RMSNorm，再 reshape 回来
     # split 后的 tensor 可能不连续，用 reshape 代替 view
     # q: [T, num_heads * head_dim] → [T * num_heads, head_dim] → norm → [T, num_heads * head_dim]
-    T = q.shape[0]
-    q = self.q_norm(q.reshape(-1, self.head_dim)).reshape(T, -1)
-    k = self.k_norm(k.reshape(-1, self.head_dim)).reshape(T, -1)
+    with stage("model::attention.qk_norm"):
+      T = q.shape[0]
+      q = self.q_norm(q.reshape(-1, self.head_dim)).reshape(T, -1)
+      k = self.k_norm(k.reshape(-1, self.head_dim)).reshape(T, -1)
 
-    q, k = self.rope(positions, q, k)
-    attn_output = self.attn(q, k, v, forward_batch)
-    output = self.o_proj(attn_output)
+    with stage("model::attention.rope"):
+      q, k = self.rope(positions, q, k)
+    with stage("model::attention.flash_attn"):
+      attn_output = self.attn(q, k, v, forward_batch)
+    with stage("model::attention.o_proj"):
+      output = self.o_proj(attn_output)
     return output
 
 
@@ -123,7 +129,7 @@ class Qwen3MLP(nn.Module, WeightLoaderMixin):
       raise ValueError(f"Unsupported activation: {hidden_act}. Only silu is supported for now.")
     self.act_fn = SiluAndMul
 
-  def load_weights(self, state_dict: Dict[str, torch.Tensor], prefix: str, device, dtype):
+  def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     gate_up_w_key = f"{prefix}.gate_up_proj.weight"
     down_w_key = f"{prefix}.down_proj.weight"
 
@@ -132,9 +138,12 @@ class Qwen3MLP(nn.Module, WeightLoaderMixin):
       self.down_proj.weight.copy_(self._to_device(state_dict[down_w_key], device, dtype))
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
-    gate_up = self.gate_up_proj(x)
-    output = self.act_fn(gate_up)
-    down = self.down_proj(output)
+    with stage("model::mlp.gate_up_proj"):
+      gate_up = self.gate_up_proj(x)
+    with stage("model::mlp.activation"):
+      output = self.act_fn(gate_up)
+    with stage("model::mlp.down_proj"):
+      down = self.down_proj(output)
     return down
 
 
@@ -164,7 +173,7 @@ class Qwen3TransformerBlock(nn.Module, WeightLoaderMixin):
     self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
     self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-  def load_weights(self, state_dict: Dict[str, torch.Tensor], prefix: str, device, dtype):
+  def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     self.input_layernorm.load_weights(state_dict, f"{prefix}.input_layernorm", device, dtype)
     self.post_attention_layernorm.load_weights(
       state_dict, f"{prefix}.post_attention_layernorm", device, dtype
@@ -177,13 +186,14 @@ class Qwen3TransformerBlock(nn.Module, WeightLoaderMixin):
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
-    residual: Optional[torch.Tensor],
-  ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if residual is None:
-      residual = hidden_states
-      hidden_states = self.input_layernorm(hidden_states)
-    else:
-      hidden_states, residual = self.input_layernorm(hidden_states, residual)
+    residual: torch.Tensor | None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    with stage("model::block.input_norm"):
+      if residual is None:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+      else:
+        hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
     hidden_states = self.self_attn(
       positions=positions,
@@ -191,7 +201,8 @@ class Qwen3TransformerBlock(nn.Module, WeightLoaderMixin):
       forward_batch=forward_batch,
     )
 
-    hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+    with stage("model::block.post_attention_norm"):
+      hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
     hidden_states = self.mlp(hidden_states)
     return hidden_states, residual
 
@@ -220,7 +231,7 @@ class Qwen3Model(nn.Module, WeightLoaderMixin):
 
     self.norm = RMSNorm(dim=config.hidden_size, eps=config.rms_norm_eps).to(device)
 
-  def load_weights(self, state_dict: Dict[str, torch.Tensor]) -> None:
+  def load_weights(self, state_dict: dict[str, torch.Tensor]) -> None:
     device, dtype = self.device, self.precision
     has_model_prefix = "model.embed_tokens.weight" in state_dict
     p = "model." if has_model_prefix else ""
@@ -239,24 +250,27 @@ class Qwen3Model(nn.Module, WeightLoaderMixin):
     forward_batch: ForwardBatch,
     return_hidden_states: bool = False,
   ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-    hidden_states = self.embedding(input_ids)
+    with stage("model::embedding"):
+      hidden_states = self.embedding(input_ids)
     all_hidden_states = [] if return_hidden_states else None
 
     residual = None
-    for layer in self.layers:
-      if return_hidden_states:
-        all_hidden_states.append(hidden_states if residual is None else hidden_states + residual)
-      hidden_states, residual = layer(
-        positions=positions,
-        hidden_states=hidden_states,
-        forward_batch=forward_batch,
-        residual=residual,
-      )
+    for layer_id, layer in enumerate(self.layers):
+      with stage(f"model::layer.{layer_id}"):
+        if return_hidden_states:
+          all_hidden_states.append(hidden_states if residual is None else hidden_states + residual)
+        hidden_states, residual = layer(
+          positions=positions,
+          hidden_states=hidden_states,
+          forward_batch=forward_batch,
+          residual=residual,
+        )
 
-    if residual is not None:
-      hidden_states = self.norm(hidden_states + residual)
-    else:
-      hidden_states = self.norm(hidden_states)
+    with stage("model::final_norm"):
+      if residual is not None:
+        hidden_states = self.norm(hidden_states + residual)
+      else:
+        hidden_states = self.norm(hidden_states)
 
     if return_hidden_states:
       return hidden_states, all_hidden_states
@@ -284,7 +298,7 @@ class Qwen3ForCausalLM(nn.Module, WeightLoaderMixin):
 
     self.lm_head = LMHead(vocab_size=config.vocab_size, embedding_dim=config.hidden_size).to(device)
 
-  def load_weights(self, state_dict: Dict[str, torch.Tensor]) -> None:
+  def load_weights(self, state_dict: dict[str, torch.Tensor]) -> None:
     device, dtype = self.device, self.precision
 
     self.qwen3.load_weights(state_dict)
@@ -315,33 +329,38 @@ class Qwen3ForCausalLM(nn.Module, WeightLoaderMixin):
       all_hidden_states = None
 
     # EXTEND 模式下只取每个序列最后一个 token 的 hidden state 做 lm_head，节省显存
-    hidden_states_for_logits = hidden_states
-    if forward_batch.forward_mode.is_extend():
-      extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None) or []
-      if extend_lens:
-        if hidden_states.dim() == 2:
-          last_token_indices = []
-          cumsum = 0
-          for length in extend_lens:
-            last_token_indices.append(cumsum + int(length) - 1)
-            cumsum += int(length)
-          hidden_states_for_logits = hidden_states[
-            torch.tensor(
-              last_token_indices,
+    with stage("model::last_token_gather"):
+      hidden_states_for_logits = hidden_states
+      if forward_batch.forward_mode.is_extend():
+        static_last_token_indices = getattr(forward_batch, "last_token_indices", None)
+        extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None) or []
+        if static_last_token_indices is not None and hidden_states.dim() == 2:
+          hidden_states_for_logits = hidden_states.index_select(0, static_last_token_indices)
+        elif extend_lens:
+          if hidden_states.dim() == 2:
+            last_token_indices = []
+            cumsum = 0
+            for length in extend_lens:
+              last_token_indices.append(cumsum + int(length) - 1)
+              cumsum += int(length)
+            hidden_states_for_logits = hidden_states[
+              torch.tensor(
+                last_token_indices,
+                device=hidden_states.device,
+                dtype=torch.int64,
+              )
+            ]
+          elif hidden_states.dim() == 3:
+            bsz = hidden_states.size(0)
+            idx = torch.tensor(
+              [int(length) - 1 for length in extend_lens[:bsz]],
               device=hidden_states.device,
               dtype=torch.int64,
-            )
-          ]
-        elif hidden_states.dim() == 3:
-          bsz = hidden_states.size(0)
-          idx = torch.tensor(
-            [int(length) - 1 for length in extend_lens[:bsz]],
-            device=hidden_states.device,
-            dtype=torch.int64,
-          ).clamp_min_(0)
-          hidden_states_for_logits = hidden_states[torch.arange(bsz, device=idx.device), idx]
+            ).clamp_min_(0)
+            hidden_states_for_logits = hidden_states[torch.arange(bsz, device=idx.device), idx]
 
-    logits = self.lm_head(hidden_states_for_logits)
+    with stage("model::lm_head"):
+      logits = self.lm_head(hidden_states_for_logits)
 
     return BaseModelOutput(
       logits=logits,

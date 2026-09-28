@@ -338,8 +338,16 @@ class Qwen2ForCausalLM(nn.Module, WeightLoaderMixin):
     # For generation/sampling we only need the logits of the *last token* of each sequence.
     hidden_states_for_logits = hidden_states
     if forward_batch.forward_mode.is_extend():
+      static_last_token_indices = getattr(forward_batch, "last_token_indices", None)
       extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None) or []
-      if extend_lens:
+      if static_last_token_indices is not None and hidden_states.dim() == 2:
+        # BCG supplies a fixed-address index buffer.  Updating its contents
+        # before replay changes which rows are projected without introducing a
+        # capture-unsafe CPU -> CUDA allocation inside model.forward().
+        hidden_states_for_logits = hidden_states.index_select(
+          0, static_last_token_indices
+        )
+      elif extend_lens:
         if hidden_states.dim() == 2:
           # hidden_states: [total_tokens, hidden]
           last_token_indices = []
