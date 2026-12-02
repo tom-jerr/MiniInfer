@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 
@@ -15,6 +17,10 @@ def model_path(request) -> str:
   model = request.config.getoption("--model")
   if not model:
     pytest.skip("No --model provided for real-model tests.")
+
+  # A local checkout is the common case offline; only repo ids need a lookup.
+  if os.path.isdir(model):
+    return os.path.abspath(model)
 
   try:
     import huggingface_hub

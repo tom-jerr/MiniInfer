@@ -1,7 +1,8 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum, auto
 from typing import Optional, List, ClassVar
+import secrets
 
 import torch
 from itertools import count
@@ -46,14 +47,18 @@ class Req:
   # block_size = 256
   counter = count()
 
-  def __init__(self, token_ids: list[int], sampling_params=SamplingParams()):
+  def __init__(self, token_ids: list[int], sampling_params=None):
+    sampling_params = replace(sampling_params) if sampling_params is not None else SamplingParams()
     self.req_id = next(Req.counter)
     self.origin_input_ids = copy(token_ids)  # 切断与外部变量的联系，让 Req 拥有这份数据的独占权
     self.output_ids = []
     # fill_ids = origin_input_ids + output_ids. Used in chunked prefill.
     self.fill_ids = []
-    # keep original sampling params for downstream components (e.g., sampler)
+    # Own validated parameters; caller mutation cannot change an in-flight draw.
     self.sampling_params = sampling_params
+    # Data-plane RNG identity; slot IDs and scheduling order never select draws.
+    self.sampling_seed = sampling_params.seed if sampling_params.seed is not None else (
+      secrets.randbits(64) if sampling_params.temperature > 0 else 0)
     # ============ sampling related ============
     self.temperature = sampling_params.temperature
     self.max_tokens = sampling_params.max_tokens
@@ -77,6 +82,24 @@ class Req:
     """used last_node and cache_protected_len in update radix cache"""
     self.last_node = None
     self.cache_protected_len = 0  # 已经保护的 KV cache 长度，防止被驱逐
+    # Hybrid 模型（线性注意力 + full attention）：状态快照只在页边界存在，所以
+    # 「能复用的前缀」= min(页命中, 最深状态边界)。混合路径下 prefix_indices /
+    # cache_protected_len 都被截断到状态边界（页命中更深的那些页留在 radix 里，
+    # 本请求不引用），page_hit_len 只用于统计。
+    # 见 docs/混合模型_KV与递归状态共存的缓存设计.md
+    self.prefill_reuse_len = 0
+    self.state_hit_len = 0
+    self.state_snapshot_id = None
+    #: HiCache L2：命中的状态在主机层时的槽号（模型装载前先 H2D 恢复）
+    self.state_host_snapshot = None
+    #: L3：命中的状态在 flash 时的记录句柄（模型装载前从 L3 读回运行缓冲）
+    self.state_flash_snapshot = None
+    #: 页命中比状态边界更深的那个分叉深度（SGLang 的 mamba_branching_seqlen）：
+    #: 请求跑到该深度时会**粘住**一份状态快照，供下次同前缀请求吃更深命中。
+    self.state_branching_len = 0
+    self.page_hit_len = 0
+    # 模型在页边界捕获的状态快照 [(slot, covered_len), ...]，请求释放时挂到 radix 节点。
+    self.state_snapshot_out: list[tuple[int, int]] | None = None
 
     # ============ chunked prefill related ============
     self.is_chunked = False  # 是否是 chunked 请求
@@ -91,8 +114,8 @@ class Req:
 
   @property
   def remaining_prefill_len(self) -> int:
-    """剩余需要 prefill 的长度"""
-    return self.total_input_len - self.chunked_prefill_len - self.cache_protected_len
+    """剩余需要 prefill 的长度（从 prefill_reuse_len 之后算起）"""
+    return self.total_input_len - self.chunked_prefill_len - self.prefill_reuse_len
 
   def is_prefill_complete(self) -> bool:
     """检查 prefill 是否完成"""
@@ -249,12 +272,17 @@ class ForwardBatch:
   # ============ kv cache related ============
   # The indices of requests in the req_to_token_pool
   req_pool_indices: torch.Tensor = None
+  state_actions: Optional[tuple] = None
+  sample_row_indices_cpu: Optional[tuple] = None
+  logits_are_selected: bool = False
   # The indices of output tokens in the token_to_kv_pool
   out_cache_loc: torch.Tensor = None
   attn_backend: AttentionBackend = None
   # Native scheduler path: dense page IDs, [batch, max_pages].  Attention
   # consumes these directly instead of expanding a token-width request table.
   native_block_table: Optional[torch.Tensor] = None
+  # Launch translated cache locations once; stores must not translate again.
+  cache_locs_are_physical: bool = False
   # sequences that participate in this forward step (for sampling metadata)
   all_seqs: List[Req] = None
 
@@ -263,6 +291,14 @@ class ForwardBatch:
   sampling_temperatures: Optional[torch.Tensor] = None
   sampling_top_ps: Optional[torch.Tensor] = None
   sampling_top_ks: Optional[torch.Tensor] = None
+  sampling_keys: Optional[torch.Tensor] = None
+  sampling_max_top_k: Optional[int] = None
+  # These flags belong to the sampling view as well as the forward view.
+  # Dataclass replacement for a TOKEN subset must preserve routing/filtering;
+  # transient attributes silently fell back to blocking parameter construction.
+  sampling_all_greedy: bool = False
+  sampling_all_non_greedy: bool = True
+  sampling_enable_top_k_top_p: bool = False
   # CPU-side metadata to avoid GPU->CPU sync in sampling.
   # sampling_max_top_k: Optional[int] = None
   # Optional device-side indices of the last token per sequence in an EXTEND/MIXED

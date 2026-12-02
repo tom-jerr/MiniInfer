@@ -5,7 +5,7 @@ idea and most code from tranformers
 import json
 from pathlib import Path
 from typing import Any
-from .base import PretrainedConfig
+from .base import PretrainedConfig, rope_theta_from_hf
 
 
 class Qwen2Config(PretrainedConfig):
@@ -98,7 +98,7 @@ class Qwen2Config(PretrainedConfig):
       max_position_embeddings=hf_config.max_position_embeddings,
       initializer_range=getattr(hf_config, "initializer_range", 0.02),
       rms_norm_eps=hf_config.rms_norm_eps,
-      rope_theta=hf_config.rope_theta,
+      rope_theta=rope_theta_from_hf(hf_config, default=10000.0),
       rope_scaling=getattr(hf_config, "rope_scaling", None),
       attention_dropout=getattr(hf_config, "attention_dropout", 0.0),
       tie_word_embeddings=getattr(hf_config, "tie_word_embeddings", False),

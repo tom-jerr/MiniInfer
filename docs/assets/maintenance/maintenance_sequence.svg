@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="640" viewBox="0 0 1320 640">
+  <desc>maintenance_sequence</desc>
+  <style>text{font-family:DejaVu Sans, Arial, sans-serif;}</style>
+  <rect x="0" y="0" width="1320" height="640" fill="#ffffff"/>
+  <text x="924.33" y="45.00" font-size="25" fill="#202124" font-weight="600" text-anchor="start"><tspan x="40.00" y="45.00" font-family="Droid Sans Fallback">后台搬页与</tspan><tspan x="165.00" y="45.00" font-family="DejaVu Sans"> decode</tspan><tspan x="275.40" y="45.00" font-family="Droid Sans Fallback">：旧</tspan><tspan x="325.40" y="45.00" font-family="DejaVu Sans"> producer → copy → mapping → move_done</tspan></text>
+  <text x="560.25" y="78.00" font-size="15" fill="#5f6368" font-weight="400" text-anchor="start"><tspan x="40.00" y="78.00" font-family="Droid Sans Fallback">示意，不按比例；被搬页无</tspan><tspan x="220.00" y="78.00" font-family="DejaVu Sans"> owner</tspan><tspan x="271.12" y="78.00" font-family="Droid Sans Fallback">、</tspan><tspan x="286.12" y="78.00" font-family="DejaVu Sans">lock </tspan><tspan x="321.16" y="78.00" font-family="Droid Sans Fallback">或在飞</tspan><tspan x="366.16" y="78.00" font-family="DejaVu Sans"> lease</tspan><tspan x="410.56" y="78.00" font-family="Droid Sans Fallback">，</tspan><tspan x="425.56" y="78.00" font-family="DejaVu Sans">decode </tspan><tspan x="485.25" y="78.00" font-family="Droid Sans Fallback">使用其他页</tspan></text>
+  <text x="139.13" y="179.00" font-size="16" fill="#202124" font-weight="600" text-anchor="start"><tspan x="40.00" y="179.00" font-family="DejaVu Sans">host driver</tspan></text>
+  <line x1="235.00" y1="220.00" x2="1275.00" y2="220.00" stroke="#dadce0" stroke-width="1.2" stroke-linecap="butt"/>
+  <text x="179.72" y="299.00" font-size="16" fill="#202124" font-weight="600" text-anchor="start"><tspan x="40.00" y="299.00" font-family="DejaVu Sans">forward stream</tspan></text>
+  <line x1="235.00" y1="340.00" x2="1275.00" y2="340.00" stroke="#dadce0" stroke-width="1.2" stroke-linecap="butt"/>
+  <text x="225.71" y="419.00" font-size="16" fill="#202124" font-weight="600" text-anchor="start"><tspan x="40.00" y="419.00" font-family="DejaVu Sans">maintenance stream</tspan></text>
+  <line x1="235.00" y1="460.00" x2="1275.00" y2="460.00" stroke="#dadce0" stroke-width="1.2" stroke-linecap="butt"/>
+  <text x="213.58" y="539.00" font-size="16" fill="#202124" font-weight="600" text-anchor="start"><tspan x="40.00" y="539.00" font-family="DejaVu Sans">Rust physical lease</tspan></text>
+  <line x1="235.00" y1="580.00" x2="1275.00" y2="580.00" stroke="#dadce0" stroke-width="1.2" stroke-linecap="butt"/>
+  <rect x="435.00" y="150.00" width="200.00" height="55.00" rx="7" fill="#e8f0fe" stroke="#1a73e8" stroke-width="1.0"/>
+  <text x="598.15" y="181.00" font-size="15" fill="#1a73e8" font-weight="400" text-anchor="start"><tspan x="447.00" y="181.00" font-family="DejaVu Sans">reserve </tspan><tspan x="508.15" y="181.00" font-family="Droid Sans Fallback">无冲突缓存页</tspan></text>
+  <rect x="870.00" y="150.00" width="170.00" height="55.00" rx="7" fill="#e6f4ea" stroke="#188038" stroke-width="1.0"/>
+  <text x="1012.48" y="181.00" font-size="15" fill="#188038" font-weight="400" text-anchor="start"><tspan x="882.00" y="181.00" font-family="DejaVu Sans">query </tspan><tspan x="930.07" y="181.00" font-family="Droid Sans Fallback">完成</tspan><tspan x="960.07" y="181.00" font-family="DejaVu Sans"> → ACK</tspan></text>
+  <rect x="245.00" y="270.00" width="165.00" height="55.00" rx="7" fill="#e6f4ea" stroke="#188038" stroke-width="1.0"/>
+  <text x="378.74" y="301.00" font-size="15" fill="#188038" font-weight="400" text-anchor="start"><tspan x="257.00" y="301.00" font-family="Droid Sans Fallback">旧</tspan><tspan x="272.00" y="301.00" font-family="DejaVu Sans"> producer </tspan><tspan x="348.74" y="301.00" font-family="Droid Sans Fallback">完成</tspan></text>
+  <rect x="435.00" y="270.00" width="405.00" height="55.00" rx="7" fill="#e6f4ea" stroke="#188038" stroke-width="1.0"/>
+  <text x="682.72" y="301.00" font-size="15" fill="#188038" font-weight="400" text-anchor="start"><tspan x="447.00" y="301.00" font-family="DejaVu Sans">N+1 / N+2</tspan><tspan x="528.26" y="301.00" font-family="Droid Sans Fallback">：无关页</tspan><tspan x="588.26" y="301.00" font-family="DejaVu Sans"> decode </tspan><tspan x="652.72" y="301.00" font-family="Droid Sans Fallback">继续</tspan></text>
+  <rect x="1050.00" y="270.00" width="225.00" height="55.00" rx="7" fill="#e6f4ea" stroke="#188038" stroke-width="1.0"/>
+  <text x="1231.42" y="301.00" font-size="15" fill="#188038" font-weight="400" text-anchor="start"><tspan x="1062.00" y="301.00" font-family="DejaVu Sans">wait → </tspan><tspan x="1115.61" y="301.00" font-family="Droid Sans Fallback">使用新</tspan><tspan x="1160.61" y="301.00" font-family="DejaVu Sans"> mapping</tspan></text>
+  <rect x="435.00" y="390.00" width="195.00" height="55.00" rx="7" fill="#fef7e0" stroke="#b06000" stroke-width="1.0"/>
+  <text x="603.69" y="421.00" font-size="15" fill="#b06000" font-weight="400" text-anchor="start"><tspan x="447.00" y="421.00" font-family="DejaVu Sans">wait </tspan><tspan x="483.28" y="421.00" font-family="Droid Sans Fallback">旧</tspan><tspan x="498.28" y="421.00" font-family="DejaVu Sans"> event → copy</tspan></text>
+  <rect x="650.00" y="390.00" width="155.00" height="55.00" rx="7" fill="#fef7e0" stroke="#b06000" stroke-width="1.0"/>
+  <text x="794.39" y="421.00" font-size="15" fill="#b06000" font-weight="400" text-anchor="start"><tspan x="662.00" y="421.00" font-family="DejaVu Sans">map DMA → done</tspan></text>
+  <rect x="435.00" y="510.00" width="435.00" height="55.00" rx="7" fill="#e8f0fe" stroke="#1a73e8" stroke-width="1.0"/>
+  <text x="775.32" y="541.00" font-size="15" fill="#1a73e8" font-weight="400" text-anchor="start"><tspan x="447.00" y="541.00" font-family="Droid Sans Fallback">源</tspan><tspan x="462.00" y="541.00" font-family="DejaVu Sans">/</tspan><tspan x="467.05" y="541.00" font-family="Droid Sans Fallback">目标</tspan><tspan x="497.05" y="541.00" font-family="DejaVu Sans"> lease</tspan><tspan x="541.45" y="541.00" font-family="Droid Sans Fallback">：</tspan><tspan x="556.45" y="541.00" font-family="DejaVu Sans">moving + reserved</tspan><tspan x="700.32" y="541.00" font-family="Droid Sans Fallback">，禁止复用</tspan></text>
+  <rect x="890.00" y="510.00" width="385.00" height="55.00" rx="7" fill="#e8f0fe" stroke="#1a73e8" stroke-width="1.0"/>
+  <text x="1173.26" y="541.00" font-size="15" fill="#1a73e8" font-weight="400" text-anchor="start"><tspan x="902.00" y="541.00" font-family="DejaVu Sans">ACK</tspan><tspan x="932.31" y="541.00" font-family="Droid Sans Fallback">：改</tspan><tspan x="962.31" y="541.00" font-family="DejaVu Sans"> binding / epoch</tspan><tspan x="1083.26" y="541.00" font-family="Droid Sans Fallback">，源才可复用</tspan></text>
+  <path d="M 410.00 298.00 L 420.00 298.00 L 420.00 417.00 L 435.00 417.00" fill="none" stroke="#188038" stroke-width="1.2"/>
+  <path d="M 435.00 417.00 L 427.00 420.36 L 427.00 413.64 Z" fill="#188038"/>
+  <path d="M 805.00 417.00 L 850.00 417.00 L 850.00 177.00 L 870.00 177.00" fill="none" stroke="#b06000" stroke-width="1.2"/>
+  <path d="M 870.00 177.00 L 862.00 180.36 L 862.00 173.64 Z" fill="#b06000"/>
+  <path d="M 805.00 431.00 L 1025.00 431.00 L 1025.00 298.00 L 1050.00 298.00" fill="none" stroke="#b06000" stroke-width="1.2"/>
+  <path d="M 1050.00 298.00 L 1042.00 301.36 L 1042.00 294.64 Z" fill="#b06000"/>
+  <text x="1033.49" y="457.00" font-size="14" fill="#b06000" font-weight="400" text-anchor="start"><tspan x="850.00" y="457.00" font-family="Droid Sans Fallback">只等待所用页的</tspan><tspan x="948.00" y="457.00" font-family="DejaVu Sans"> move_done</tspan></text>
+  <text x="734.48" y="609.00" font-size="15" fill="#5f6368" font-weight="400" text-anchor="start"><tspan x="40.00" y="609.00" font-family="DejaVu Sans">active writer / reader / tier copy → </tspan><tspan x="300.74" y="609.00" font-family="Droid Sans Fallback">此页延后；普通</tspan><tspan x="405.74" y="609.00" font-family="DejaVu Sans"> decode </tspan><tspan x="470.20" y="609.00" font-family="Droid Sans Fallback">不调用</tspan><tspan x="515.20" y="609.00" font-family="DejaVu Sans"> synchronize </tspan><tspan x="614.48" y="609.00" font-family="Droid Sans Fallback">为后台压缩排水。</tspan></text>
+</svg>

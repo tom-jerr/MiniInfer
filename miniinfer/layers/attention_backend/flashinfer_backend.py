@@ -1,9 +1,8 @@
 from __future__ import annotations
-import math
+
 import torch
 from miniinfer.utils import get_logger
 from dataclasses import dataclass
-from typing import Optional, TYPE_CHECKING, Tuple
 
 try:
   import flashinfer
@@ -14,8 +13,7 @@ from .base_backend import AttentionBackend
 from miniinfer.layers.attention import AttentionImpl
 from miniinfer.scheduler.scheduler_batch import ForwardBatch
 
-if TYPE_CHECKING:
-  from miniinfer.kvcache.kv_cache_manager import KVCacheManager
+from miniinfer.kvcache.kv_cache_manager import KVCacheManager
 
 logger = get_logger(__name__)
 
@@ -45,6 +43,14 @@ class FlashInferBackend(AttentionBackend):
     self.kv_cache_mgr = kv_cache_mgr
     self.page_size = kv_cache_mgr.page_size
     self.device = kv_cache_mgr.device
+    # 量化 KV：存储 dtype 与模型 dtype 不同（fp8）时 plan 里声明 kv_data_type，
+    # forward 里把 k_scale/v_scale 交给 flashinfer 反量化（约定：存 k/scale，读乘回）。
+    _kv_dtype = getattr(kv_cache_mgr, "kv_dtype", None)
+    _model_dtype = getattr(kv_cache_mgr, "dtype", None)
+    self._kv_data_type = None if _kv_dtype is None or _kv_dtype == _model_dtype else _kv_dtype
+    self._kv_scale = (
+      None if self._kv_data_type is None else float(getattr(kv_cache_mgr, "kv_scale", 1.0))
+    )
 
     if flashinfer is None:
       raise ImportError("flashinfer is not installed")
@@ -61,6 +67,12 @@ class FlashInferBackend(AttentionBackend):
     )
 
     self.forward_metadata: FlashInferMetadata = None
+    # 一步内的 plan 缓存。`plan()` / `begin_forward()` 都含 host 侧按序列的规划
+    # （indptr 展开、workspace 重建），而同一 batch 的 metadata 对每一层都相同
+    # （heads / head_dim 一致时），因此每步只需 plan 一次，而不是每层一次。
+    self._metadata_epoch = 0
+    self._prefill_plan_key = None
+    self._decode_plan_key = None
     # 每个 cuda-graph capture batch size 一组静态 buffer + 一个 use_cuda_graph=True
     # 的 wrapper（FlashInfer graph 模式要求 _fixed_batch_size 固定，故每 size 一个）。
     self._cg_buffers: dict = {}
@@ -75,6 +87,20 @@ class FlashInferBackend(AttentionBackend):
   def init_forward_metadata(self, forward_batch: ForwardBatch):
     metadata = FlashInferMetadata()
 
+    # Native packets already know the CSR geometry on CPU. Giving FlashInfer
+    # host indptr/last-page lengths avoids its two mandatory .to("cpu") waits;
+    # GPU indices remain required when physical placement translates pages.
+    if getattr(forward_batch, "native_kv_indptr_cpu", None) is not None:
+      metadata.paged_kv_indptr = forward_batch.native_kv_indptr_cpu
+      metadata.paged_kv_indices = forward_batch.native_kv_indices
+      metadata.paged_kv_last_page_len = forward_batch.native_kv_last_page_len_cpu
+      if not forward_batch.forward_mode.is_decode():
+        metadata.qo_indptr = forward_batch.native_qo_indptr_cpu
+      self.forward_metadata = metadata
+      self._metadata_epoch += 1
+      self._prefill_plan_key = self._decode_plan_key = None
+      return
+
     batch_size = forward_batch.batch_size
     seq_lens = forward_batch.seq_lens
 
@@ -87,8 +113,6 @@ class FlashInferBackend(AttentionBackend):
         max_seq_len = int(forward_batch.seq_lens_cpu.max())
       else:
         max_seq_len = int(seq_lens.max().item())
-
-    num_pages_max = (max_seq_len + self.page_size - 1) // self.page_size
 
     page_table = forward_batch.native_block_table
     if not isinstance(page_table, torch.Tensor):
@@ -137,6 +161,10 @@ class FlashInferBackend(AttentionBackend):
           torch.cumsum(seq_lens, dim=0, out=metadata.qo_indptr[1:])
 
     self.forward_metadata = metadata
+    # 新的一步：旧的 plan 作废（eager 路径在第一次 forward 时重新 plan）。
+    self._metadata_epoch += 1
+    self._prefill_plan_key = None
+    self._decode_plan_key = None
 
   def init_cuda_graph_metadata(
     self,
@@ -184,12 +212,18 @@ class FlashInferBackend(AttentionBackend):
 
     # forward_metadata 指向本 batch_size 的 buffer，供 forward_decode 在 capture
     # 时找到 wrapper（forward_decode 用 q.shape[0] 选 wrapper）。
-    self.forward_metadata = FlashInferMetadata()
-    self.forward_metadata.block_table = block_table
-    self.forward_metadata.cache_seqlens = cache_seqlens
-    self.forward_metadata.paged_kv_indptr = indptr
-    self.forward_metadata.paged_kv_indices = indices
-    self.forward_metadata.paged_kv_last_page_len = last_page_len
+    graph_metadata = FlashInferMetadata()
+    graph_metadata.block_table = block_table
+    graph_metadata.cache_seqlens = cache_seqlens
+    graph_metadata.paged_kv_indptr = indptr
+    graph_metadata.paged_kv_indices = indices
+    graph_metadata.paged_kv_last_page_len = last_page_len
+    # 标记：这份 metadata 属于 batch_size 的图（只有它能用 _cg_wrappers[bs]）。
+    # 没有这个标记的 metadata（eager 每步新造）一律走普通 decode_wrapper——
+    # 否则「图回放 + 回落 eager」混用同一个 use_cuda_graph=True wrapper 的
+    # 内部 buffer/plan，会静默产出错误 logits（hybrid 之前正是栽在这里）。
+    graph_metadata.graph_bs = batch_size
+    self.forward_metadata = graph_metadata
     self.forward_metadata.cu_seqlens_q = torch.arange(
       0, batch_size + 1, dtype=torch.int32, device=device
     )
@@ -252,7 +286,33 @@ class FlashInferBackend(AttentionBackend):
         head_dim=hdim,
         page_size=self.page_size,
         q_data_type=dt,
+        kv_data_type=self._kv_data_type,
       )
+      # 这一步的 plan 已经建好；per-layer 的 forward_decode 直接命中，不再重 plan。
+      self._metadata_epoch += 1
+      self._prefill_plan_key = None
+      self._decode_plan_key = (self._metadata_epoch, id(wrapper), heads)
+
+  def update_native_cuda_graph_metadata(self, forward_batch, padded_bs) -> bool:
+    """Reuse packet CSR when the graph has no padded rows; otherwise fallback."""
+    if forward_batch.batch_size != padded_bs or getattr(forward_batch, "native_kv_indptr_cpu", None) is None:
+      return False
+    heads = self._cg_heads
+    if heads is None:
+      return False
+    wrapper = self._cg_wrappers[padded_bs]
+    num_qo, num_kv, hdim, dt = heads
+    wrapper.plan(
+      forward_batch.native_kv_indptr_cpu,
+      forward_batch.native_kv_indices,
+      forward_batch.native_kv_last_page_len_cpu,
+      num_qo_heads=num_qo, num_kv_heads=num_kv, head_dim=hdim,
+      page_size=self.page_size, q_data_type=dt, kv_data_type=self._kv_data_type,
+    )
+    self._metadata_epoch += 1
+    self._prefill_plan_key = None
+    self._decode_plan_key = (self._metadata_epoch, id(wrapper), heads)
+    return True
 
   def forward_decode(
     self,
@@ -277,14 +337,17 @@ class FlashInferBackend(AttentionBackend):
         cache_loc,
         k,
         v,
+        loc_is_physical=forward_batch.cache_locs_are_physical,
       )
 
     metadata = self.forward_metadata
     bs = q.shape[0]
 
-    # 选 wrapper：cuda-graph 路径用对应 batch_size 的 use_cuda_graph=True wrapper；
-    # eager 路径用 self.decode_wrapper。graph 开启时 _cg_wrappers 非空。
-    cg_wrapper = self._cg_wrappers.get(bs) if self._cg_wrappers else None
+    # 选 wrapper：**只有**当前 metadata 就是该 batch size 的图 metadata 时才用
+    # use_cuda_graph=True 的 wrapper（它的内部 buffer/plan 只允许图路径碰）；
+    # 其余情况（eager / 图未命中）用普通 decode_wrapper。
+    graph_bs = getattr(metadata, "graph_bs", None)
+    cg_wrapper = self._cg_wrappers.get(bs) if (self._cg_wrappers and graph_bs == bs) else None
     wrapper = cg_wrapper if cg_wrapper is not None else self.decode_wrapper
 
     # 缓存 heads/dim/dtype，供 update_cuda_graph_metadata 调 plan() 用。
@@ -296,10 +359,15 @@ class FlashInferBackend(AttentionBackend):
         q.dtype,
       )
 
-    # graph 模式：replay 前 update_cuda_graph_metadata 已调 plan()；warmup（未捕获）
-    # 时这里调一次 plan 建立 wrapper 状态；capture 时跳过（plan 含 CPU 规划）。
-    # eager 模式：每步调 plan（decode_wrapper 非 graph，stateful）。
-    if not torch.cuda.is_current_stream_capturing():
+    # graph 模式：replay 前 update_cuda_graph_metadata 已调 plan() 并写好 key；
+    # warmup（未捕获）时这里调一次 plan 建立 wrapper 状态；capture 时跳过。
+    # eager 模式：每步第一次 forward 时 plan（同一 batch 的 metadata 对所有层
+    # 相同，重 plan 只会重复 host 侧规划并引入 stream 同步）。
+    # key 里必须带 wrapper：graph 路径按 batch size 各有一个 cg wrapper，
+    # 只比较 heads 会让不同 batch size 误命中上一步的 plan。
+    heads = (layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim, q.dtype)
+    key = (self._metadata_epoch, id(wrapper), heads)
+    if self._decode_plan_key != key and not torch.cuda.is_current_stream_capturing():
       wrapper.plan(
         metadata.paged_kv_indptr,
         metadata.paged_kv_indices,
@@ -309,7 +377,9 @@ class FlashInferBackend(AttentionBackend):
         head_dim=layer.head_dim,
         page_size=self.page_size,
         q_data_type=q.dtype,
+        kv_data_type=self._kv_data_type,
       )
+      self._decode_plan_key = key
 
     # Get KV buffers
     key_cache, value_cache = self.kv_cache_mgr.get_kv_buffer(layer.layer_id)
@@ -324,9 +394,13 @@ class FlashInferBackend(AttentionBackend):
       q.view(-1, layer.tp_q_head_num, layer.head_dim),
       (key_cache, value_cache),
       sm_scale=layer.scaling,
+      k_scale=self._kv_scale,
+      v_scale=self._kv_scale,
     )
 
     return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+
 
   def forward_extend(
     self,
@@ -345,32 +419,44 @@ class FlashInferBackend(AttentionBackend):
         cache_loc,
         k,
         v,
+        loc_is_physical=forward_batch.cache_locs_are_physical,
       )
 
     metadata = self.forward_metadata
 
-    self.prefill_wrapper.begin_forward(
-      metadata.qo_indptr,
-      metadata.paged_kv_indptr,
-      metadata.paged_kv_indices,
-      metadata.paged_kv_last_page_len,
-      num_qo_heads=layer.tp_q_head_num,
-      num_kv_heads=layer.tp_k_head_num,
-      head_dim_qk=layer.head_dim,
-      page_size=self.page_size,
-      q_data_type=q.dtype,
-    )
+    wrapper = self.prefill_wrapper
+
+    # 同一 batch 的 metadata 对所有层都一样（heads / head_dim 相同），因此每步
+    # 只 begin 一次；逐层重复会重复 host 侧规划并引入大量 stream 同步。
+    heads = (layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim, q.dtype)
+    key = (self._metadata_epoch, heads, id(wrapper))
+    if self._prefill_plan_key != key and not torch.cuda.is_current_stream_capturing():
+      wrapper.begin_forward(
+        metadata.qo_indptr,
+        metadata.paged_kv_indptr,
+        metadata.paged_kv_indices,
+        metadata.paged_kv_last_page_len,
+        num_qo_heads=layer.tp_q_head_num,
+        num_kv_heads=layer.tp_k_head_num,
+        head_dim_qk=layer.head_dim,
+        page_size=self.page_size,
+        q_data_type=q.dtype,
+        kv_data_type=self._kv_data_type,
+      )
+      self._prefill_plan_key = key
 
     key_cache, value_cache = self.kv_cache_mgr.get_kv_buffer(layer.layer_id)
     # NHD layout: [num_pages, page_size, num_heads, head_dim]（与 decode 一致，不 permute）。
     key_cache = key_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
     value_cache = value_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
 
-    output = self.prefill_wrapper.forward(
+    output = wrapper.forward(
       q.view(-1, layer.tp_q_head_num, layer.head_dim),
       (key_cache, value_cache),
       causal=True,
       sm_scale=layer.scaling,
+      k_scale=self._kv_scale,
+      v_scale=self._kv_scale,
     )
 
     return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)

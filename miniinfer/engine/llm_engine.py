@@ -1,46 +1,48 @@
 """
-LLMEngine - 对外暴露的统一接口
+LLMEngine - C++20 控制面与 Python/CUDA 数据面的统一接口
 
-运行模式:
-1. 单进程模式 (默认): 所有组件在同一进程内运行
-2. 多进程模式: 预留接口（当前未实现）
+单一运行模式：单进程，C++20 控制面（csrc/scheduler -> miniinfer_scheduler）负责调度与缓存账本，
+Python/CUDA 数据面负责模型执行。
 
 Usage:
-    # 单进程模式 (默认)
-    engine = LLMEngine(model_path="...")
+    engine = LLMEngine(model="...")
     outputs = engine.generate(prompts, sampling_params)
-
-    # 多进程模式 (当前未实现，会抛 NotImplementedError)
-    # engine = LLMEngine(model_path="...", use_multiprocess=True)
 """
 
 import atexit
+import threading
+import gc
+import os
+import time
 from miniinfer.utils import get_logger
 import queue
 from dataclasses import dataclass, field, fields
-from time import perf_counter
-from typing import List, Optional, Union, Dict, Any, Generator, Sequence
+from typing import Any, Dict, List, Mapping, Optional
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch
 
 from miniinfer.kvcache.kv_cache_manager import KVCacheManager
-from miniinfer.config.engine.config import EngineConfig
+from miniinfer.layers.linear import clear_quant_weight_cache
+from miniinfer.config.engine.config import EngineConfig, resolve_kv_cache_dtype
+from miniinfer.config.engine.capabilities import (
+  environment_flag,
+  resolve_execution,
+  validate_engine_options,
+  validate_runtime,
+)
+from miniinfer.kvcache.prefetch import PrefetchCostModel
 from miniinfer.utils.memory_utils import calc_max_total_tokens
 from miniinfer.utils.profiler_utils import profile_methods, stage
 from .model_runner import ModelRunner
-from .overlap_executor import OverlapExecutor
 from .incremental_batch_tokenizer import IncrementalBatchTokenizer
-from miniinfer.scheduler.scheduler import Scheduler
 from miniinfer.scheduler.scheduler_batch import (
   Req,
-  ScheduledBatch,
   ForwardBatch,
-  BatchResult,
 )
 
 from ..utils.sampling_params import SamplingParams
-from ..utils.crash_logger import log_inference_crash
+from ..utils.request_validation import validate_request
 from .detokenizer import IncrementalDecoder
 
 logger = get_logger(__name__)
@@ -53,7 +55,7 @@ class RequestOutput:
   request_id: int
   delta_text: str
   full_text: str
-  token_id: int
+  token_id: Optional[int]
   output_token_ids: List[int]
   finished: bool
   finish_reason: Optional[str] = None
@@ -68,7 +70,17 @@ class StepOutput:
   num_decode_tokens: int = 0
   # When this step runs a prefill/extend batch, expose per-request cache stats.
   prefill_prefix_lens: Dict[int, int] = field(default_factory=dict)
+  #: Requests whose prefill row this step started a *new* incarnation (a fresh
+  #: admission, i.e. `state_action != CONTINUE`). A retracted request re-enters
+  #: this way, which is how a caller can tell "chunk of one prefill" from
+  #: "computed twice because of a retract" without guessing.
+  prefill_cold_ids: frozenset = frozenset()
   prefill_extend_lens: Dict[int, int] = field(default_factory=dict)
+  # `prefill_prefix_lens` carries the joint reusable boundary. Rust packets do
+  # not expose the raw page-only hybrid match, so production leaves
+  # `prefill_page_hit_lens` empty rather than inventing a component hit.
+  prefill_state_hit_lens: Dict[int, int] = field(default_factory=dict)
+  prefill_page_hit_lens: Dict[int, int] = field(default_factory=dict)
 
   @property
   def has_output(self) -> bool:
@@ -80,14 +92,12 @@ class LLMEngine:
   """
   LLM 推理引擎
 
-  当前仅支持单进程模式。
-  多进程模式接口保留，但暂未实现（use_multiprocess=True 会抛异常）。
+  单进程：Rust 控制面 + Python/CUDA 数据面。
   """
 
   def __init__(
     self,
     model: str,
-    use_multiprocess: bool = False,
     **kwargs,
   ):
     """
@@ -95,11 +105,11 @@ class LLMEngine:
 
     Args:
         model: 模型路径或 HuggingFace model id
-        use_multiprocess: 是否使用多进程模式
         **kwargs: 其他配置参数
     """
-    # 提取出 EngineConfig 类真正定义了的参数
+    # 提取出 EngineConfig 类真正定义了的参数；未知选项直接拒绝，不静默忽略。
     config_fields = {field.name for field in fields(EngineConfig)}
+    validate_engine_options(kwargs, config_fields)
     config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
     self.config = EngineConfig(model, **config_kwargs)
 
@@ -110,75 +120,41 @@ class LLMEngine:
     self.use_chat_template = kwargs.get("use_chat_template", "auto")
     self.system_prompt = kwargs.get("system_prompt", "You are a helpful assistant.")
     self.debug = bool(kwargs.get("debug", True))
-    self.debug_logit_topk = int(kwargs.get("debug_logit_topk", 5))
     # Optional callback to generate per-batch vocab masks for grammar-constrained sampling.
     # Signature: fn(forward_batch: ForwardBatch) -> Optional[torch.Tensor]
     self.vocab_mask_fn = kwargs.get("vocab_mask_fn", None)
+    self._maintenance_policy = kwargs.get("maintenance_policy")
+    self._physical_pages = kwargs.get("physical_pages")
+    policy_file = os.environ.get("MINIINFER_MAINTENANCE_POLICY")
+    if self._maintenance_policy is None and policy_file:
+      import json
+      with open(policy_file) as file:
+        self._maintenance_policy = json.load(file)
 
-    self.use_multiprocess = use_multiprocess
     self._started = False
     # 流式模式下每步 detokenize 产出 delta_text；非流式（generate）跳过每步 detok
     # （避免 O(seq_len) × num_steps 的开销，长序列下占 CPU ~60%），改为结束时对
     # 每个请求 decode 一次全量 token。
     self._streaming = False
 
-    if use_multiprocess:
-      # 多进程模式：本对象仅作 client 侧壳，推理在三个 worker 进程中完成。
-      # 委托公共 API 给 MultiProcessEngine；__enter__/__exit__ 仍走 self.start/stop。
-      from miniinfer.engine.multi_process_engine import MultiProcessEngine
-
-      self._mp_engine = MultiProcessEngine(model, engine_kwargs=config_kwargs)
-      self.start = self._mp_engine.start
-      self.stop = self._mp_engine.stop
-      self.generate = self._mp_engine.generate
-      self.stream_generate = self._mp_engine.stream_generate
-      atexit.register(self.stop)
-      return
-
+    # 能力门禁：未实现/不兼容的组合在加载权重前拒绝（host/flash checkpoint、
+    # KV offload、TP>1、未知架构、内核几何等），并记录本次请求的执行能力。
+    self.capability = resolve_execution(
+      self.config,
+      resolve_kv_cache_dtype(getattr(self.config, "kv_cache_dtype", "auto"), self.config.dtype),
+      options=kwargs,
+      environment=os.environ,
+    )
+    # Validate the C++20 control-plane extension before loading model weights.
+    from .cpp_control_plane import load_native  # noqa: F401
+    load_native()
+    self.execution_backend = "cpp"
     self._init_single_process_mode()
     self._req_by_id: Dict[int, Req] = {}
 
     atexit.register(self.stop)
 
   # ======================== private helper function ========================
-  def _debug_print_topk_next_tokens(
-    self, logits: torch.Tensor, forward_batch: ForwardBatch
-  ) -> None:
-    topk = self.debug_logit_topk
-    if topk <= 0:
-      return
-    if logits is None:
-      return
-
-    with torch.no_grad():
-      if forward_batch.forward_mode.is_extend():
-        if logits.size(0) == forward_batch.batch_size:
-          logits_for_sampling = logits
-        else:
-          extend_lens = forward_batch.extend_seq_lens_cpu or []
-          last_token_indices: List[int] = []
-          cumsum = 0
-          for length in extend_lens:
-            last_token_indices.append(cumsum + int(length) - 1)
-            cumsum += int(length)
-          if not last_token_indices:
-            return
-          # 优化：使用 torch.as_tensor 避免 CUDA 同步
-          idx_cpu = torch.as_tensor(last_token_indices, dtype=torch.int64)
-          idx = idx_cpu.to(logits.device, non_blocking=True)
-          logits_for_sampling = logits[idx]
-      else:
-        logits_for_sampling = logits
-
-      k = min(int(topk), int(logits_for_sampling.shape[-1]))
-      top_vals, top_ids = torch.topk(logits_for_sampling, k=k, dim=-1)
-
-      for i, req in enumerate(forward_batch.all_seqs):
-        candidates = []
-        for val, tid in zip(top_vals[i].tolist(), top_ids[i].tolist()):
-          text = self.tokenizer.decode([int(tid)], skip_special_tokens=False)
-          candidates.append((int(tid), val, repr(text)))
-        logger.debug("req=%s top%d next_token candidates: %s", req.req_id, k, candidates)
 
   # ======== prompt encoding (compat) ========
   def _encode_prompt(self, prompt: str) -> List[int]:
@@ -197,6 +173,400 @@ class LLMEngine:
       )
     with stage("stage::Tokenizer.encode_one"):
       return prompt_tokenizer.encode_one(prompt)
+
+  # ======== hybrid 模型（Qwen3.5 等）的状态池 ========
+  def _hybrid_model(self):
+    """自管 hybrid 状态的模型（Qwen3.5），非 hybrid 返回 None。"""
+    model = getattr(self.model_runner, "model", None)
+    return model if hasattr(model, "hybrid_state_spec") else None
+
+  def _kv_num_layers(self) -> int:
+    """paged KV 实际占用的层数：hybrid 模型只有 full-attention 层占 KV。"""
+    model = self._hybrid_model()
+    kv_layers = getattr(model, "kv_num_layers", None) if model is not None else None
+    return int(kv_layers) if kv_layers else self.config.text_hf_config.num_hidden_layers
+
+  @staticmethod
+  def plan_state_slots(config, spec, *, available_bytes: int | None = None) -> int:
+    """状态槽数：**按并发推导**，再用字节上限与环境变量收敛（对齐 SGLang 口径）。
+
+    SGLang 的 `max_mamba_cache_size` 是 ``ratio × max_running_requests``（基数 3：
+    一个请求的工作态 + 最多 2 份留给前缀复用的快照），并受字节预算约束。这里同构：
+
+    - ``MINIINFER_HYBRID_STATE_SLOTS`` 显式指定时以它为准（调试/压测用）；
+    - 否则 ``ratio × max_num_seqs``，``ratio = MINIINFER_HYBRID_STATE_SLOT_RATIO``（默认 3）；
+    - 上限：``MINIINFER_HYBRID_STATE_MAX_MB``，未设时取可用显存的 25%（给出
+      ``available_bytes`` 时）——避免高并发下状态池把 KV 预算吃光。
+    """
+    slot_bytes = int(spec.bytes_per_snapshot())
+    explicit = os.environ.get("MINIINFER_HYBRID_STATE_SLOTS")
+    if explicit:
+      wanted = max(int(explicit), 1)
+    else:
+      ratio_env = os.environ.get("MINIINFER_HYBRID_STATE_SLOT_RATIO")
+      if ratio_env:
+        ratio = max(int(ratio_env), 1)
+      else:
+        # Measured on the tool group (32 sessions x 4 turns): whether a host
+        # checkpoint can be restored is decided by `handles + holds < slots`
+        # (`state_restore_slot_available`), with `handles` up to
+        # `snapshot_keep x live sessions` and `holds` up to `max_num_seqs`. The old
+        # 3x ratio (18 slots at 6 sequences) sat exactly on that bound and forfeited
+        # about half the restores: turn-3 hits 49k, vs 69k with `keep + 2` (24) and
+        # 73k with 48 slots. `snapshot_keep + 2` is the first size with slack.
+        snapshot_keep = max(int(os.environ.get("MINIINFER_HYBRID_SNAPSHOT_KEEP", "2") or 2), 1)
+        ratio = snapshot_keep + 2
+      wanted = max(ratio * max(int(getattr(config, "max_num_seqs", 1) or 1), 1), 1)
+    cap_mb = float(os.environ.get("MINIINFER_HYBRID_STATE_MAX_MB", "0") or 0)
+    budget = int(cap_mb * 1024 * 1024) if cap_mb > 0 else (
+      int(available_bytes * 0.25) if available_bytes else 0
+    )
+    if budget > 0 and slot_bytes > 0:
+      wanted = min(wanted, max(budget // slot_bytes, 1))
+    return max(wanted, 1)
+
+  def _init_hybrid_state_pool(self):
+    """建状态快照池并注入模型；非 hybrid 模型返回 None。
+
+    槽位数按并发推导（`plan_state_slots`：``ratio × max_num_seqs``，默认 ratio=3），
+    可用 ``MINIINFER_HYBRID_STATE_SLOTS`` 显式覆盖。每个槽位存全部 linear 层在某个页边界
+    的状态，只有被 radix 节点引用的槽位不会被 LRU 驱逐。
+    """
+    model = self._hybrid_model()
+    if model is None:
+      return None
+    import os
+
+    from miniinfer.kvcache import StatePool
+
+    spec = model.hybrid_state_spec()
+    from miniinfer.utils.memory_utils import get_available_gpu_memory
+
+    slots = self.plan_state_slots(
+      self.config, spec,
+      available_bytes=int(
+        get_available_gpu_memory(gpu_memory_utilization=self.config.gpu_memory_utilization)
+      ),
+    )
+    # 默认开启：统一池（KV 与 GDN 状态共用一条缓冲、联合预算 + 运行时让位）已与独立池
+    # 性能持平、正确性对齐（见 docs/统一池_前缀复用NaN_定位与修复.md，e2e 6/6）。
+    # 需要退回两个独立池时显式置 0。
+    unified = os.environ.get("MINIINFER_UNIFIED_POOL", "1").strip().lower() in (
+      "1", "true", "on", "yes",
+    )
+    pool = None
+    if unified:
+      pool = self._init_unified_hybrid_pool(model, spec, slots)
+    if pool is None:
+      pool = StatePool(spec, num_slots=slots, device="cuda")
+    model.attach_engine_cache(pool, self.config.page_size)
+    # P0.5c：槽位预算才是复用率的开关之一。压到并发以下时池必然饱和，
+    # 前缀复用会退化成「退到更浅的边界重算」（τ-bench 实测 state hit 0.108 vs 0.218）。
+    max_seqs = int(getattr(self.config, "max_num_seqs", 0) or 0)
+    if max_seqs and int(slots) < max_seqs:
+      logger.warning(
+        "Hybrid state pool 只有 %d 槽 < 并发上限 %d：状态池必然饱和，前缀复用会退化 —— "
+        "见 docs/KV外置_tier_manager_方案与执行计划.md §6（可用 MINIINFER_HYBRID_STATE_SLOTS 覆盖）",
+        slots,
+        max_seqs,
+      )
+    logger.info(
+      "Hybrid state pool: %d slots x %.1f MB = %.2f GB (recurrent=%s%s, conv=%s)",
+      slots,
+      spec.bytes_per_snapshot() / (1024**2),
+      slots * spec.bytes_per_snapshot() / (1024**3),
+      spec.recurrent_dtype,
+      "" if spec.recurrent_store == "none" else f"->{spec.recurrent_store}",
+      spec.conv_dtype,
+    )
+    return pool
+
+  @staticmethod
+  def _build_unified_state_views(buffer, spec, *, state_slots: int, want_scale: bool):
+    """切出统一池右端的每槽状态视图（槽自右向左锚定：slot 0 在最右端）。
+
+    `within` 是**相对该槽起点**的偏移。槽地址 = total - (slot+1)*slot_bytes，与"当前用了
+    多少个槽"无关：在边界侧回收槽时其余槽不搬家、视图不用重切、CUDA Graph 地址不失效。
+    """
+    def itemsize(dtype):
+      return torch.tensor([], dtype=dtype).element_size()
+
+    rec_dtype, conv_dtype = spec.recurrent_dtype, spec.conv_dtype
+    rec_itemsize, conv_itemsize = itemsize(rec_dtype), itemsize(conv_dtype)
+    scale_itemsize = itemsize(rec_dtype)
+    rec_elems = spec.num_value_heads * spec.key_head_dim * spec.value_head_dim
+    scale_elems = spec.num_value_heads * spec.key_head_dim
+    conv_elems = spec.conv_dim * spec.conv_kernel
+    views = {"recurrent": [], "conv": [], "recurrent_scale": [] if want_scale else None}
+
+    def cut(slot: int, offset: int, nbytes: int, dtype, shape, bucket: str):
+      tensor = buffer.state_slot_view(slot, offset, nbytes, dtype=dtype, shape=shape)
+      if bucket != "recurrent_scale" or views["recurrent_scale"] is not None:
+        views[bucket].append(tensor)
+
+    slot_bytes = 0
+    for slot in range(state_slots):
+      # `off` is the offset **inside one slot**: the loop below must start from
+      # zero for every slot, otherwise slot `s`'s views land at `total - slot_bytes
+      # + off` and alias slot 0's bytes (all slots would share one state).
+      off = 0
+      for _layer in range(spec.num_layers):
+        cut(slot, off, rec_elems * rec_itemsize, rec_dtype,
+            (spec.num_value_heads, spec.key_head_dim, spec.value_head_dim), "recurrent")
+        off += rec_elems * rec_itemsize
+        if want_scale:
+          cut(slot, off, scale_elems * scale_itemsize, rec_dtype,
+              (spec.num_value_heads, spec.key_head_dim, 1), "recurrent_scale")
+          off += scale_elems * scale_itemsize
+        cut(slot, off, conv_elems * conv_itemsize, conv_dtype,
+            (spec.conv_dim, spec.conv_kernel), "conv")
+        off += conv_elems * conv_itemsize
+      slot_bytes = off
+    return views, slot_bytes
+
+  def _unified_capacity_at(self, boundary: int) -> int:
+    """Usable tokens inside complete physical pages, excluding page zero."""
+    page = self.kv_cache_mgr.page_size if hasattr(self, "kv_cache_mgr") else self.config.page_size
+    bpt = self._unified_bytes_per_token
+    return max(min((boundary // (bpt * page) - 1) * page,
+                   self._unified_kv_span_tokens), 0)
+
+  def _unified_reclaim_kv(self, need_tokens: int) -> int:
+    """Release unreferenced boundary slots; count complete pages only."""
+    pool, state = self._unified_pool, self._unified_state_pool
+    if pool is None or state is None or not pool.compact_kv or need_tokens <= 0:
+      return 0
+    old = self._unified_kv_tokens
+    slot_tokens = self._unified_slot_bytes // self._unified_bytes_per_token
+    page = self.kv_cache_mgr.page_size
+    if slot_tokens < page:
+      return 0
+    want = min(max(1, (need_tokens + slot_tokens - 1) // slot_tokens), state.num_slots - 1)
+    if self._unified_capacity_at(pool.state_start + want * self._unified_slot_bytes) <= old:
+      return 0
+    freed = state.reclaim_tail_slots(want)
+    if not freed:
+      return 0
+    pool.release_state_slots(freed)
+    capacity = self._unified_capacity_at(pool.state_start)
+    tokens = capacity - old
+    self._unified_kv_tokens = self.max_total_tokens = capacity
+    self.kv_cache_mgr.size = capacity
+    return tokens
+
+  def _unified_slot_pages(self) -> int:
+    """Exact frontier reduction required to restore one state slot."""
+    pool, state = self._unified_pool, self._unified_state_pool
+    if pool is None or state is None or state.num_slots >= state.capacity_slots:
+      return 0
+    future = self._unified_capacity_at(pool.state_start - self._unified_slot_bytes)
+    return (self._unified_kv_tokens - future) // self.kv_cache_mgr.page_size
+
+  def _unified_lend_to_state(self, pages: int) -> int:
+    """Commit one restored slot after Rust drains and shrinks its frontier."""
+    pool, state = self._unified_pool, self._unified_state_pool
+    required = self._unified_slot_pages()
+    if pool is None or state is None or required <= 0 or pages != required:
+      return 0
+    gained = state.restore_tail_slots(1)
+    if not gained:
+      return 0
+    if pool.restore_state_slots(gained) != gained:
+      state.reclaim_tail_slots(gained)
+      raise RuntimeError("unified state and byte geometry disagree")
+    capacity = self._unified_capacity_at(pool.state_start)
+    self._unified_kv_tokens = self.max_total_tokens = capacity
+    self.kv_cache_mgr.size = capacity
+    return gained
+
+  def _unified_yieldable_tokens(self) -> int:
+    """还能从状态侧让出多少 KV token（准入用；无副作用，真正让位发生在缺页时）。
+
+    只算**边界侧空闲槽**（下标最大、地址最低的那一端），并按页取整：与
+    `_unified_reclaim_kv` 的换算口径一致，避免"账面有、分配器发不出"。
+    """
+    pool = self._unified_pool
+    state_pool = getattr(self, "_unified_state_pool", None)
+    slot_bytes = int(getattr(self, "_unified_slot_bytes", 0))
+    bpt = int(getattr(self, "_unified_bytes_per_token", 0))
+    if pool is None or state_pool is None or slot_bytes <= 0 or bpt <= 0:
+      return 0
+    if not getattr(pool, "compact_kv", False):
+      return 0
+    page = int(getattr(getattr(self, "kv_cache_mgr", None), "page_size", 1) or 1)
+    per_slot = slot_bytes // bpt
+    if per_slot < page:
+      return 0
+    room = int(getattr(self, "_unified_kv_span_tokens", 0)) - int(
+      getattr(self, "_unified_kv_tokens", 0)
+    )
+    if room <= 0:
+      return 0
+    live = state_pool.live_slots()
+    free_boundary = 0
+    while (
+      state_pool.num_slots - 1 - free_boundary >= 1
+      and (state_pool.num_slots - 1 - free_boundary) not in live
+    ):
+      free_boundary += 1
+    return self._unified_capacity_at(pool.state_start + free_boundary * slot_bytes) - self._unified_kv_tokens
+
+  def _init_unified_hybrid_pool(self, model, spec, slots: int):
+    """统一池：一条 `uint8` 缓冲区同时承载 Full KV 与 GDN 状态（SGLang UnifiedKVPool 口径）。
+
+    预算一份、两端分配：先满足 KV 下限，再把状态槽给到想要的个数，其余字节全给 KV。
+    好处是「状态槽多占一段、KV 就少一段」不再是两个各自拍脑袋的预算（见
+    `miniinfer/kvcache/unified_pool.py`）。任一环节失败都返回 None，回落成两个独立池
+    ——这条路径是容量优化，正确性不依赖它。
+    """
+    import os
+
+    from miniinfer.config.engine.config import resolve_kv_cache_dtype
+    from miniinfer.kvcache.state_pool import StatePool
+    from miniinfer.kvcache.unified_pool import UnifiedMemoryPool, plan_unified_split
+    from miniinfer.utils.memory_utils import (
+      get_available_gpu_memory,
+      get_kv_cache_bytes_per_token,
+    )
+
+    try:
+      config = self.config
+      available = int(
+        get_available_gpu_memory(gpu_memory_utilization=config.gpu_memory_utilization)
+      )
+      if available <= 0:
+        return None
+      bytes_per_token = int(get_kv_cache_bytes_per_token(config, layers=self._kv_num_layers()))
+      slot_bytes = int(spec.bytes_per_snapshot())
+      # 与独立池同口径的留白：`calc_max_total_tokens` 用 reserved_ratio=0.20 给激活/GEMM
+      # workspace/attention 临时缓冲留余量。统一池若把 available 吃干，这些临时缓冲只能
+      # 现申请（大块 conv-join cat、int8 GEMM 输出），实测 conv-join 的 cat 有效带宽从
+      # 56 GB/s 掉到 1.7 GB/s、W8A8 慢 8.8×（见 docs §8.4）——原来独立池"没有这个问题"
+      # 只是因为那 20% 余量刚好够，不是统一池本身的性质。
+      reserve = max(min(float(os.environ.get("MINIINFER_UNIFIED_RESERVED_RATIO", "0.20")), 0.9), 0.0)
+      available = int(available * (1.0 - reserve))
+      # 缓冲区尺寸必须对齐：状态区起点是 `total - state_bytes`，total 不对齐会让 fp32
+      # 状态视图的 storage_offset 不是 4 的倍数（torch 直接报 storage_offset must be
+      # divisible by 4），整个统一池会静默初始化失败。按 4096 向下取整，顺带保证行首 16B 对齐。
+      available -= available % 4096
+      kv_min_mb = float(os.environ.get("MINIINFER_UNIFIED_KV_MIN_MB", "512"))
+      # 预算连「最小 KV + 至少一个状态槽」都不够时**不要**动手：统一池会一次性吃掉
+      # 整段 available，小预算/多进程共卡时（0.4 util + 别的任务占着显存）会让紧随其后的
+      # 回退估算（按 mem_get_info）算出 0，引擎直接起不来。
+      min_need = int(kv_min_mb * 1024 * 1024) + slot_bytes * 1
+      if available < min_need:
+        logger.info(
+          "UnifiedKVPool: 预算 %.2fGB(留白 %.0f%%) < 最小需求 %.2fGB(kv_min %.2fGB + 1 槽)，跳过统一池",
+          available / 1024**3, reserve * 100, min_need / 1024**3, kv_min_mb / 1024,
+        )
+        return None
+      kv_bytes, state_bytes = plan_unified_split(
+        available,
+        kv_bytes_min=int(kv_min_mb * 1024 * 1024),
+        state_slot_bytes=slot_bytes,
+        state_slots_wanted=slots,
+      )
+      state_slots = max(state_bytes // slot_bytes, 1)
+      kv_dtype = resolve_kv_cache_dtype(
+        getattr(config, "kv_cache_dtype", "auto"), config.dtype
+      )
+      if kv_dtype == torch.int8:
+        # int8 KV 还要一张 fp32 的 per-(slot, head) scale 平面，统一池的 KV 视图没有它；
+        # 回落两个独立池（KV 独立分配 + 独立的状态槽池）。
+        logger.info("int8 KV 暂不支持统一池（缺 scale 平面）；回落独立的 KV / 状态池")
+        self._unified_kv_tokens = 0
+        return None
+      text = config.text_hf_config
+      heads = int(text.num_key_value_heads)
+      head_dim = int(
+        getattr(text, "head_dim", text.hidden_size // text.num_attention_heads)
+      )
+      kv_layers = int(self._kv_num_layers())
+      page = int(config.page_size)
+      per_row_bytes = heads * head_dim * torch.tensor([], dtype=kv_dtype).element_size()
+      page_major = (
+        os.environ.get("MINIINFER_KV_LAYOUT", "page_major").strip().lower() == "page_major"
+        and kv_dtype.itemsize == 2  # 量化 KV 的 store 未做 stride 化，退回层主序
+      )
+      # KV 视图跨度：
+      # - 页主序（紧凑寻址）：每个 token 的 2L 行在 token 内连续 ⇒ 已用字节 = 容量 × 每 token
+      #   字节（从 0 连续），所以跨度可以**超分**到"整段预算减去最小状态保留"，容量仍由当前
+      #   边界 state_start 约束 ⇒ 状态侧让出的字节能在运行时**就地**变成 KV 容量（无需搬迁）。
+      # - 层主序：只能按自己那份预算切；跨度一大会让后面几层的切片落进状态区，写快照就把那几层
+      #   KV 覆盖成垃圾（见 docs/统一池_前缀复用NaN_定位与修复.md）。
+      if page_major:
+        span_bytes = max(available - slot_bytes, bytes_per_token * page * 2)
+      else:
+        span_bytes = max(kv_bytes, bytes_per_token * page * 2)
+      span_rows = max(span_bytes // bytes_per_token, 1)
+      kv_row = max(span_rows // page * page, page * 2)
+      buffer = UnifiedMemoryPool(
+        available,
+        kv_span_bytes=kv_row * bytes_per_token,
+        device="cuda",
+        state_bytes=state_bytes,
+        # 槽是地址锚定的最小单位；槽自右向左排，边界随槽数移动
+        slot_bytes=slot_bytes,
+        # 紧凑寻址 ⇒ 允许声明跨度越过当前边界（容量仍受边界约束）
+        compact_kv=page_major,
+      )
+      if page_major:
+        ks, vs = buffer.kv_page_major_views(
+          0, kv_row, num_layers=kv_layers, heads=heads, dim=head_dim, dtype=kv_dtype
+        )
+        kv_views = list(zip(ks, vs))
+      else:
+        view_off = 0
+        kv_views = []
+        per_kv = kv_row * per_row_bytes
+        for _ in range(kv_layers):
+          k = buffer.kv_view(view_off, per_kv, dtype=kv_dtype, shape=(kv_row, heads, head_dim))
+          v = buffer.kv_view(
+            view_off + per_kv, per_kv, dtype=kv_dtype, shape=(kv_row, heads, head_dim)
+          )
+          kv_views.append((k, v))
+          view_off += 2 * per_kv
+
+      # 状态视图（统一池的高端区域，按 [slot * layers + layer] 顺序）
+      want_scale = spec.recurrent_store == "int8"
+      state_views, state_off = self._build_unified_state_views(
+        buffer, spec, state_slots=state_slots, want_scale=want_scale
+      )
+      if state_off > state_bytes:
+        raise ValueError(f"状态视图需要 {state_off} B 超过规划 {state_bytes} B")
+
+      pool = StatePool(spec, num_slots=state_slots, device="cuda", views=state_views)
+      self._unified_bytes_per_token = bytes_per_token
+      self._unified_slot_bytes = slot_bytes
+      self._unified_state_pool = pool
+      self._unified_pool = buffer
+      self._unified_kv_views = kv_views
+      # 容量受**当前边界**约束（超分的跨度只是"将来可以用"），上限是视图能覆盖的行数
+      self._unified_kv_span_tokens = max(kv_row - page, 1)
+      self._unified_kv_tokens = max(
+        min((buffer.state_start // (bytes_per_token * page) - 1) * page, self._unified_kv_span_tokens), 1
+      )
+      logger.info(
+        "UnifiedKVPool: total=%.2fGB -> KV span %.2fGB(kv_min %.2fGB, 初始容量 %d tok) + "
+        "state %.2fGB(%d 槽 x %.1fMB)",
+        available / 1024**3, buffer.kv_span_bytes / 1024**3, kv_min_mb / 1024,
+        self._unified_kv_tokens, state_bytes / 1024**3, state_slots, slot_bytes / 1024**2,
+      )
+      return pool
+    except Exception as error:  # noqa: BLE001 - 纯容量优化，失败回落独立池
+      logger.warning("UnifiedKVPool 初始化失败(%r)；回落两个独立池", error)
+      # 必须把统一池的引用全部丢掉并归还缓存：否则那条 GB 级缓冲被 torch 缓存住，
+      # 紧接着的 calc_max_total_tokens 按 mem_get_info 只会算出 0，引擎直接起不来
+      # （"no GPU memory left for the KV cache"）。
+      self._unified_pool = None
+      self._unified_kv_views = None
+      self._unified_state_pool = None
+      self._unified_state_layout = []
+      self._unified_state_spec = None
+      self._unified_kv_tokens = 0
+      gc.collect()
+      torch.cuda.empty_cache()
+      return None
 
   # ======== init helper function =========
   def _init_single_process_mode(self):
@@ -221,31 +591,72 @@ class LLMEngine:
       )
 
     # 步骤 2: 模型加载完成后，基于实际已分配显存计算 max_total_tokens
+    # 混合模型（Qwen3.5 等）：先建状态快照池（它就是显存的一部分，先分配让
+    # calc_max_total_tokens 用 mem_get_info 看到它），KV 预算按 full-attention 层算。
     logger.info("Step 2: Calculating max_total_tokens based on actual GPU memory usage...")
-    with stage("stage::LLMEngine.init.calc_max_total_tokens"):
-      self.max_total_tokens = calc_max_total_tokens(self.config, log=logger)
+    with stage("stage::LLMEngine.init.hybrid_state_pool"):
+      state_pool = self._init_hybrid_state_pool()
+    if getattr(self, "_unified_kv_tokens", None):
+      # 统一池已经把预算一次性分配完（KV 张量 + 状态区都在那条缓冲里），
+      # 再按「剩余显存」估算 KV 只会算出 0——容量由联合规划直接给出。
+      self.max_total_tokens = int(self._unified_kv_tokens)
+      logger.info("UnifiedKVPool: KV 容量取自联合规划 = %d tokens", self.max_total_tokens)
+    elif getattr(self.config, "max_total_tokens", None):
+      # 显式预算（覆盖自动计算）：探测在 WSL2 上会被分配器里不可回收的 split 块压成 0，
+      # 而分配器的缓存池其实还能放 KV —— 这时按调用方给的容量建池。
+      self.max_total_tokens = int(self.config.max_total_tokens)
+      logger.info(
+        "KV 容量由 config.max_total_tokens 指定 = %d tokens（跳过显存探测）",
+        self.max_total_tokens,
+      )
+    else:
+      with stage("stage::LLMEngine.init.calc_max_total_tokens"):
+        self.max_total_tokens = calc_max_total_tokens(
+          self.config, kv_layers=self._kv_num_layers(), log=logger
+        )
 
     # 步骤 3: 初始化 KV Cache 管理器
     logger.info("Step 3: Initializing KV Cache Manager...")
     with stage("stage::LLMEngine.init.kv_cache_mgr"):
       self.kv_cache_mgr = KVCacheManager(
         size=self.max_total_tokens,
+        storage_only=True,
         max_requests=config.max_num_seqs,
         max_context_len=config.max_context_len,
-        num_layers=config.hf_config.num_hidden_layers,
-        num_heads=config.hf_config.num_key_value_heads,  # 使用 KV head 数量，支持 GQA
+        num_layers=self._kv_num_layers(),
+        num_heads=config.text_hf_config.num_key_value_heads,  # 使用 KV head 数量，支持 GQA
         head_dim=getattr(
-          config.hf_config,
+          config.text_hf_config,
           "head_dim",
-          config.hf_config.hidden_size // config.hf_config.num_attention_heads,
+          config.text_hf_config.hidden_size // config.text_hf_config.num_attention_heads,
         ),
         dtype=config.dtype,
         device="cuda",
         enable_prefix_cache=config.enable_prefix_cache,
         page_size=config.page_size,
         max_extend_tokens=config.max_extend_len,
+        state_pool=state_pool,
+        # 统一池：KV 张量由引擎那条 uint8 缓冲区切出（见 _init_unified_hybrid_pool）
+        kv_views=getattr(self, "_unified_kv_views", None),
+        kv_cache_dtype=resolve_kv_cache_dtype(
+          getattr(config, "kv_cache_dtype", "auto"), config.dtype
+        ),
+        kv_cache_scale=float(getattr(config, "kv_cache_scale", 1.0)),
+        # HiCache 代价模型：默认带宽按 PCIe 标定（可用 env 覆盖），prefill 速率给本机
+        # 实测量级。两者都只影响「拉 L2 还是重算」的取舍，不影响正确性。
+        prefetch_model=PrefetchCostModel(
+          bandwidth_bytes_per_s=float(os.environ.get("MINIINFER_HICACHE_BW_GBPS", "6.0")) * 1e9,
+          prefill_tokens_per_s=float(os.environ.get("MINIINFER_HICACHE_PREFILL_TPS", "6000")),
+        ),
       )
 
+    if getattr(self, "_unified_state_pool", None) is not None:
+      # 统一池：准入把"可让出"的容量算进可用量；缺页时真正让位（零搬迁、容量受跨度约束）
+      self.kv_cache_mgr.set_yield_query(self._unified_yieldable_tokens)
+      self.kv_cache_mgr.set_reclaim_hook(self._unified_reclaim_kv)
+      # 反向（KV → 状态）由 Rust frontier 驱动，先 drain/resize，再恢复状态槽。
+      self.kv_cache_mgr.set_shrink_query(self._unified_slot_pages)
+      self.kv_cache_mgr.set_shrink_hook(self._unified_lend_to_state)
     # 步骤 4: 设置 ModelRunner 的 kv_cache_mgr 并初始化 attn_backend
     logger.info("Step 4: Initializing attention backend...")
     with stage("stage::LLMEngine.init.set_kv_cache_mgr"):
@@ -273,15 +684,19 @@ class LLMEngine:
       )
     self.config.eos = self.tokenizer.eos_token_id
 
-    # Scheduler (传入 tokenizer 和 model_runner)
-    with stage("stage::LLMEngine.init.scheduler"):
-      self.scheduler = Scheduler(self.config, self.tokenizer, self.kv_cache_mgr)
-
     # 步骤 5: 初始化 CUDA Graph (如果未禁用)
     if not self.config.enforce_eager:
       logger.info("Step 5: Initializing CUDA Graph for decode acceleration...")
       cuda_graph_max_bs = self.config.cuda_graph_max_bs
       if cuda_graph_max_bs <= 0:
+        cuda_graph_max_bs = self.config.max_num_seqs
+      if cuda_graph_max_bs > self.config.max_num_seqs:
+        # 捕获的 batch 不能超过请求池大小：否则捕获时的 dummy batch 会越过
+        # req_pool / 状态池边界，直接 device-side assert（实测）
+        logger.warning(
+          "cuda_graph_max_bs=%d 大于 max_num_seqs=%d，已钳制到后者",
+          cuda_graph_max_bs, self.config.max_num_seqs,
+        )
         cuda_graph_max_bs = self.config.max_num_seqs
       with stage("stage::LLMEngine.init.cuda_graph"):
         self.model_runner.init_cuda_graph(
@@ -291,164 +706,45 @@ class LLMEngine:
     else:
       logger.info("Step 5: CUDA Graph disabled (enforce_eager=True)")
 
-    # 步骤 6: 初始化 Overlap Executor (双 batch 交替执行)
-    enable_overlap = self.config.enable_overlap
-    logger.info(f"Step 6: Initializing Overlap Executor (enabled={enable_overlap})...")
-    with stage("stage::LLMEngine.init.overlap_executor"):
-      self.overlap_executor = OverlapExecutor(
-        max_running_requests=self.config.max_num_seqs,
-        max_chunks_per_request=4,
-        device="cuda",
-        enable_overlap=enable_overlap,
-        overlap_depth=self.config.overlap_depth,
-      )
-
-    # 步骤 7: 预热 release path，避免第一次 drain_pending_releases() 触发
-    # Runtime Triggered Module Loading。
-    with stage("stage::LLMEngine.init.release_path_warmup"):
-      self.kv_cache_mgr.warmup_release_path()
-
-    # 步骤 8: 预热 schedule path，覆盖 prefill / decode / mixed 中首次触发的
-    # CUDA/Triton 模块加载。
-    with stage("stage::LLMEngine.init.schedule_path_warmup"):
-      self.scheduler.warmup_schedule_path(device=torch.device("cuda"))
-
-    # 追踪上一个 batch 用于 overlap 判断
-    self._last_batch: Optional[ScheduledBatch] = None
-
-    # 异步请求队列：支持在推理过程中动态添加请求
-    # 线程安全，可从任意线程调用 submit_request()
+    # Sole production control plane: C++20 miniinfer_scheduler.
+    from .cpp_control_plane import CppControlPlane
+    unified = getattr(self, "_unified_pool", None)
+    self.capability = validate_runtime(
+      self.capability, self.model_runner, self.kv_cache_mgr.storage,
+      unified=unified is not None,
+    )
+    for notice in self.capability.notices:
+      logger.warning("execution capability: %s", notice)
+    logger.info(
+      "Execution capability: family=%s attention=%s kv=%s layout=%s requested_graph=%s actual_graph=%s unified=%s",
+      self.capability.model_family, self.capability.attention.name, self.capability.kv_dtype,
+      self.capability.kv_layout, self.capability.graph_strategy,
+      self.capability.actual_graph_strategy, self.capability.actual_unified_pool,
+    )
+    total_pages = self.max_total_tokens // config.page_size
+    self.control_plane = CppControlPlane(
+      self.model_runner,
+      max_running=config.max_num_seqs,
+      token_budget=config.max_extend_len,
+      num_pages=total_pages,
+      page_size=config.page_size,
+      enable_prefix_cache=config.enable_prefix_cache,
+      vocab_mask_fn=self._build_vocab_mask if self.vocab_mask_fn is not None else None,
+    )
+    self._host_tier = None
+    self._host_store = None
     self._pending_requests: queue.Queue = queue.Queue()
-
+    self._request_lock = threading.Lock()
+    self._closing = False
     self._started = True
 
-  # ======== add request and step function ========
-  def add_requests(
-    self,
-    prompts: Sequence[Union[str, List[int]]],
-    sampling_params: Sequence[SamplingParams],
-  ) -> List[int]:
-    if not prompts:
-      return []
-    if len(prompts) != len(sampling_params):
-      raise ValueError(
-        f"prompts and sampling_params length mismatch: {len(prompts)} vs {len(sampling_params)}"
-      )
+  @staticmethod
+  def host_tier_requested(environment: Mapping[str, str] | None = None) -> bool:
+    """Whether this process asks for the pinned host L2 (`MINIINFER_TIER_KV`)."""
+    from miniinfer.config.engine.capabilities import environment_flag
 
-    token_ids_list: List[List[int]] = [[] for _ in range(len(prompts))]
-    to_encode: List[str] = []
-    to_encode_indices: List[int] = []
-
-    for i, prompt in enumerate(prompts):
-      if isinstance(prompt, str):
-        to_encode.append(prompt)
-        to_encode_indices.append(i)
-      else:
-        token_ids_list[i] = list(prompt)
-
-    if to_encode:
-      with stage("stage::Tokenizer.encode_batch"):
-        encoded = self.prompt_tokenizer.encode_batch(to_encode)
-      for i, ids in zip(to_encode_indices, encoded):
-        token_ids_list[i] = ids
-
-    request_ids: List[int] = []
-    for token_ids, param in zip(token_ids_list, sampling_params):
-      req = Req(token_ids, param)
-      self.scheduler.add(req)
-      self._req_by_id[req.req_id] = req
-      request_ids.append(req.req_id)
-    return request_ids
-
-  def submit_request(
-    self,
-    prompt: Union[str, List[int]],
-    sampling_params: Optional[SamplingParams] = None,
-  ) -> int:
-    """
-    异步提交请求（线程安全）
-
-    请求会被加入待处理队列，在下一次 step_overlap() 调用时处理。
-    可以从任意线程调用此方法，适用于 online serving 场景。
-
-    Args:
-        prompt: 输入 prompt（文本或 token ids）
-        sampling_params: 采样参数
-
-    Returns:
-        request_id: 请求 ID
-    """
-    if sampling_params is None:
-      sampling_params = SamplingParams()
-
-    # 预先 tokenize（如果需要）
-    if isinstance(prompt, str):
-      token_ids = self.prompt_tokenizer.encode_one(prompt)
-    else:
-      token_ids = list(prompt)
-
-    req = Req(token_ids, sampling_params)
-    self._req_by_id[req.req_id] = req
-    self._pending_requests.put(req)
-    return req.req_id
-
-  def _recv_requests(self) -> int:
-    """
-    处理异步提交的请求（SGLang 风格 recv_requests）
-
-    从 _pending_requests 队列中取出所有待处理请求，加入 scheduler。
-    此方法在 step_overlap() 开头调用。
-
-    Returns:
-        处理的请求数量
-    """
-    count = 0
-    while not self._pending_requests.empty():
-      try:
-        req = self._pending_requests.get_nowait()
-        self.scheduler.add(req)
-        count += 1
-      except Exception:
-        break
-    return count
-
-  def _is_disable_overlap_for_batch(self, batch: Optional[ScheduledBatch]) -> bool:
-    """
-    判断是否应该禁用当前 batch 的 overlap（SGLang 风格）
-
-    禁用条件：
-    1. overlap 未启用
-    2. 连续两个 prefill/extend batch（优化 TTFT）
-    3. 当前 batch 为空
-
-    对于连续 prefill 禁用 overlap 的理由：
-    - 假设 batch A 是 prefill，batch B 也是 prefill
-    - 如果启用 overlap，process(A) 会在 forward(B) 期间执行
-    - 但 batch A 的用户想尽快看到首个 token（TTFT）
-    - 禁用 overlap 后，process(A) 在 forward(B) 之前完成
-    - 这样 batch A 的首个 token 更早返回
-
-    Args:
-        batch: 当前要执行的 batch
-
-    Returns:
-        True 如果应该禁用 overlap
-    """
-    if not self.config.enable_overlap:
-      return True
-
-    if batch is None:
-      return True
-
-    # 连续两个 prefill/extend batch 禁用 overlap 以优化 TTFT
-    if (
-      self._last_batch is not None
-      and self._last_batch.forward_mode.is_extend()
-      and batch.forward_mode.is_extend()
-    ):
-      return True
-
-    return False
+    return environment_flag(environment if environment is not None else os.environ,
+                            'MINIINFER_TIER_KV', False)
 
   def _build_vocab_mask(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
     fn = getattr(self, "vocab_mask_fn", None)
@@ -463,841 +759,218 @@ class LLMEngine:
       mask = mask.to(torch.bool)
     return mask
 
-  def step(self) -> StepOutput:
-    """
-    执行单步推理（非阻塞式）
+  # ===================== C++20 production request API =====================
+  def _register_request(self, req: Req, *, namespace_id: int = 0, sched_rank: Optional[int] = None) -> int:
+    prompt = req.origin_input_ids
+    if not prompt:
+      raise ValueError("a prompt must have at least one token")
+    self.control_plane.submit(req, namespace_id=namespace_id, sched_rank=sched_rank)
+    self._req_by_id[req.req_id] = req
+    return req.req_id
 
-    每次调用执行一个推理步骤：调度 -> forward -> sample -> 增量解码。
-    新请求可以在任意时刻通过 add_request() 添加，不会阻塞此方法。
+  def set_namespace_meta(
+    self,
+    namespace_id: int,
+    *,
+    tier: int = 1,
+    lossy_depth: int = 0,
+    keep_value: float = 0.0,
+    retain_until_ns: int = 0,
+  ) -> None:
+    self.control_plane.set_namespace_meta(
+      namespace_id,
+      tier=tier,
+      lossy_depth=lossy_depth,
+      keep_value=keep_value,
+      retain_until_ns=retain_until_ns,
+    )
 
-    Returns:
-        StepOutput: 包含本步所有请求的增量输出
-    """
-    # Drain deferred releases first so radix/prefix cache state is up-to-date for scheduling.
-    # This matters for cases like: req1 finishes -> req2 with same prompt is added immediately.
-    if getattr(self.scheduler, "pending_release_reqs", None):
-      self.scheduler.drain_pending_releases()
+  def add_requests(self, prompts, sampling_params, *, namespace_ids=None, sched_ranks=None) -> List[int]:
+    if len(prompts) != len(sampling_params):
+      raise ValueError("prompts and sampling_params length mismatch")
+    encoded = [None] * len(prompts)
+    strings = [(i, prompt) for i, prompt in enumerate(prompts) if isinstance(prompt, str)]
+    if strings:
+      ids = self.prompt_tokenizer.encode_batch([prompt for _, prompt in strings])
+      for (index, _), tokens in zip(strings, ids):
+        encoded[index] = tokens
+    for index, prompt in enumerate(prompts):
+      if encoded[index] is None:
+        encoded[index] = list(prompt)
+    # Preflight the entire API batch before accepting any request.
+    requests = [Req(*self._validate_request(tokens, params))
+                for tokens, params in zip(encoded, sampling_params)]
+    ns_list = namespace_ids if namespace_ids is not None else [0] * len(requests)
+    rank_list = sched_ranks if sched_ranks is not None else [None] * len(requests)
+    return [self._register_request(req, namespace_id=ns, sched_rank=rk)
+            for req, ns, rk in zip(requests, ns_list, rank_list)]
 
-    # 1. 调度获取 batch
-    try:
-      with stage("stage::LLMEngine.step.schedule"):
-        batch = self.scheduler.schedule(self.model_runner.device, skip_decode_input_ids=False)
-    except Exception as exc:
-      log_inference_crash(
-        exc, scheduler=self.scheduler, model_runner=self.model_runner, stage="schedule"
-      )
-      raise
-    if batch is None or len(batch.reqs) == 0:
-      # No work this round; make sure any deferred releases are flushed so memory isn't leaked.
-      if getattr(self.scheduler, "pending_release_reqs", None):
-        self.scheduler.drain_pending_releases()
+  def _validate_request(self, tokens, params):
+    return validate_request(tokens, params, self.config.max_context_len,
+                            self.config.text_hf_config.vocab_size)
+
+  def add_request(self, prompt, sampling_params=None, *, namespace_id: int = 0, sched_rank: Optional[int] = None) -> int:
+    params = sampling_params or SamplingParams()
+    return self.add_requests([prompt], [params], namespace_ids=[namespace_id], sched_ranks=[sched_rank])[0]
+
+  def submit_request(self, prompt, sampling_params=None) -> int:
+    """Thread-safe enqueue; the serving thread alone calls the C++ scheduler."""
+    params = sampling_params or SamplingParams()
+    tokens = self.prompt_tokenizer.encode_one(prompt) if isinstance(prompt, str) else list(prompt)
+    req = Req(*self._validate_request(tokens, params))
+    with self._request_lock:
+      if self._closing or not self._started:
+        raise RuntimeError("engine is closing or stopped")
+      self._req_by_id[req.req_id] = req
+      self._pending_requests.put(req)
+    return req.req_id
+
+  def _recv_requests(self) -> int:
+    count = 0
+    while True:
+      try:
+        req = self._pending_requests.get_nowait()
+      except queue.Empty:
+        return count
+      if not req.finished:
+        self._register_request(req)
+        count += 1
+
+  def _cpp_step(self, overlap: bool) -> StepOutput:
+    self._recv_requests()
+    result = self.control_plane.advance(overlap=overlap)
+    if result is None:
       return StepOutput(outputs=[])
-
-    # 2. 执行 forward (compute stream)
-    forward_batch = None
-    try:
-      with stage("stage::LLMEngine.step.forward_batch_init"):
-        forward_batch = ForwardBatch.init_new(batch, self.model_runner.attn_backend)
-
-      with stage("stage::LLMEngine.step.forward"):
-        output = self.model_runner.forward(forward_batch)
-        logits = output.logits
-      # if self.debug_logit_topk > 0:
-      # self._debug_print_topk_next_tokens(logits, forward_batch)
-      # 3. 采样
-      with stage("stage::LLMEngine.step.sample"):
-        next_tokens = self.model_runner.sample(logits, forward_batch)
-    except Exception as exc:
-      log_inference_crash(
-        exc,
-        scheduler=self.scheduler,
-        model_runner=self.model_runner,
-        forward_batch=forward_batch,
-        scheduled_batch=batch,
-        stage="forward/sample",
-      )
-      raise
-
-    # 4. 处理结果并增量解码
-    with stage("stage::LLMEngine.step.process_result"):
-      result = BatchResult(logits=logits, next_token_ids=next_tokens)
-      outputs = self._process_step_result(batch, result)
-
-    # 5. 统计 token 数
-    num_prefill = 0
-    num_decode = 0
-    prefill_prefix_lens: Dict[int, int] = {}
-    prefill_extend_lens: Dict[int, int] = {}
-
-    decode_req_set = set()
-    if batch.decoding_reqs:
-      decode_req_set = {id(r) for r in batch.decoding_reqs}
-
-    if batch.forward_mode.is_extend():
-      # is_extend() covers both EXTEND and MIXED modes
-      if batch.prefix_lens and batch.extend_lens:
-        for req, pre_len, ext_len in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
-          if id(req) in decode_req_set:
-            # decode 请求在 mixed batch 中视为 decode token
-            num_decode += 1
-          else:
-            num_prefill += ext_len
-            prefill_prefix_lens[int(req.req_id)] = int(pre_len)
-            prefill_extend_lens[int(req.req_id)] = int(ext_len)
-      else:
-        num_prefill = sum(batch.extend_lens) if batch.extend_lens else 0
-    elif batch.forward_mode.is_decode():
-      num_decode = len(batch.reqs)
-
+    outputs = []
+    for client, token in result.tokens.items():
+      req = self._req_by_id[client]
+      finished = client in result.finished
+      reason = None
+      if finished:
+        reason = "eos" if not req.ignore_eos and token == self.config.eos else "max_tokens"
+        req.finished, req.finished_reason = True, reason
+      delta, full = "", ""
+      if self._streaming:
+        delta, _, full = self.detokenizer.decode_batch(
+          [client], [token], eos_token_id=-1 if req.ignore_eos else self.config.eos,
+          return_full_text=True,
+        )[0]
+        if finished:
+          delta += self.detokenizer.flush(client)
+          self.detokenizer.cleanup(client)
+      outputs.append(RequestOutput(
+        request_id=client, delta_text=delta, full_text=full, token_id=token,
+        output_token_ids=list(req.output_ids), finished=finished, finish_reason=reason,
+      ))
+    for client in result.finished:
+      if client in result.tokens:
+        continue
+      req = self._req_by_id[client]
+      req.finished, req.finished_reason = True, "prefill"
+      outputs.append(RequestOutput(request_id=client, delta_text="", full_text="", token_id=None,
+                                   output_token_ids=list(req.output_ids), finished=True, finish_reason="prefill"))
     return StepOutput(
       outputs=outputs,
-      num_prefill_tokens=num_prefill,
-      num_decode_tokens=num_decode,
-      prefill_prefix_lens=prefill_prefix_lens,
-      prefill_extend_lens=prefill_extend_lens,
+      num_prefill_tokens=result.num_prefill_tokens,
+      num_decode_tokens=result.num_decode_tokens,
+      prefill_prefix_lens=result.prefill_prefix_lens,
+      prefill_extend_lens=result.prefill_extend_lens,
+      prefill_cold_ids=frozenset(result.prefill_cold_ids),
+      prefill_page_hit_lens=dict(result.prefill_prefix_lens),
     )
+
+  def step(self) -> StepOutput:
+    return self._cpp_step(False)
 
   def step_overlap(self) -> StepOutput:
-    """
-    双 Batch 交替执行的推理步骤（SGLang 风格）
-
-    核心设计（参考 SGLang event_loop_overlap）:
-      - Placeholder 路径: schedule(N) → run_async(N) → process(N-1)
-                                            ↑               ↑
-                                      GPU 先启动    与 forward(N) 并行
-
-      - Conservative 路径: process(N-1) → schedule(N) → run_async(N)
-                              ↑
-                     schedule 需要正确的 output_ids
-
-    SGLang 的关键优化：
-      1. 先启动 GPU，然后在 GPU 执行时处理上一批结果
-      2. 连续两个 prefill batch 禁用 overlap，优化 TTFT（首 token 延迟）
-      3. recv_requests 在循环开头处理异步提交的新请求
-
-    Conservative 路径用于：首批请求、near-max-tokens 边界、连续 prefill。
-
-    Phases:
-      0. recv_requests: 处理 submit_request() 异步提交的请求
-      1. 判断是否可以使用 placeholder (can_use_placeholder)
-      2. Conservative: 先处理 N-1 (如果需要)
-      3. Schedule: 获取下一个 batch
-      3.5. 检测连续 prefill，禁用 overlap 优化 TTFT
-      4. run_async: 启动 GPU forward
-      5. Placeholder: GPU 运行时处理 N-1
-
-    Returns:
-        StepOutput: 包含本步所有请求的增量输出
-    """
-    outputs: List[RequestOutput] = []
-    num_prefill = 0
-    num_decode = 0
-    prefill_prefix_lens: Dict[int, int] = {}
-    prefill_extend_lens: Dict[int, int] = {}
-
-    # ===================================================================
-    # Phase 0: recv_requests — 处理异步提交的请求 (SGLang 风格)
-    #
-    # 从 _pending_requests 队列中取出所有待处理请求，加入 scheduler。
-    # 这允许用户在推理过程中动态添加请求（通过 submit_request()）。
-    # ===================================================================
-    if getattr(self, "_pending_requests", None) is not None:
-      with stage("stage::LLMEngine.step_overlap.recv_requests"):
-        self._recv_requests()
-
-    # ===================================================================
-    # Phase 1: 判断路径
-    #
-    # can_use_placeholder 决定是否走 SGLang 风格 overlap：
-    # - True: schedule 使用 placeholder input_ids，无需等待 N-1 处理完成
-    # - False: schedule 需要正确的 output_ids，必须先处理 N-1
-    # ===================================================================
-    running_batch = self.scheduler.running_batch
-    has_near_max_tokens_req = False
-    if running_batch is not None and running_batch.reqs:
-      for req in running_batch.reqs:
-        if req.finished:
-          continue
-        max_tokens = int(getattr(req, "max_tokens", 0) or 0)
-        if max_tokens > 0 and (len(getattr(req, "output_ids", [])) + 1) >= max_tokens:
-          has_near_max_tokens_req = True
-          break
-
-    can_use_placeholder = (
-      self.config.enable_overlap
-      and not has_near_max_tokens_req
-      and len(running_batch.reqs) > 0
-      and running_batch.output_ids is not None
-      # and len(running_batch.output_ids) == len(running_batch.reqs)
-    )
-
-    # ===================================================================
-    # Phase 2: Conservative 路径 — 先处理 N-1
-    #
-    # 仅当无法使用 placeholder 时（首批/near-max-tokens），先同步处理上一批。
-    # 这确保 schedule(N) 看到正确的 output_ids。
-    # ===================================================================
-    pending_step_out: Optional[StepOutput] = None
-
-    if not can_use_placeholder and self.overlap_executor.has_pending():
-      with stage("stage::LLMEngine.step_overlap.process_conservative"):
-        try:
-          pending_step_out = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-        except Exception as exc:
-          log_inference_crash(
-            exc, scheduler=self.scheduler, model_runner=self.model_runner,
-            stage="step_overlap.process_conservative",
-          )
-          raise
-
-    # ===================================================================
-    # Phase 3: Schedule（在 schedule_stream 上执行 CPU→GPU 数据准备）
-    #
-    # 所有 schedule 和 prepare 操作在 schedule_stream 上执行，
-    # forward_stream 会等待 schedule_stream 完成后再启动 GPU 计算。
-    # ===================================================================
-    schedule_stream = getattr(self.overlap_executor, "schedule_stream", None)
-    # When CUDA graph is in use, schedule_stream's GPU prep (H2D copies, position
-    # compute, allocations) for step N+1 must not race with forward_stream's graph
-    # replay for step N. Make schedule_stream wait for the last forward_stream op
-    # (the graph replay) before issuing its own GPU work. This is non-blocking on
-    # the CPU (unlike forward_stream.synchronize()), preserving CPU post-processing
-    # overlap with GPU forward.
-    if schedule_stream is not None and self.model_runner.use_cuda_graph:
-      schedule_stream.wait_stream(self.overlap_executor.forward_stream)
-    try:
-      if schedule_stream is not None:
-        with torch.cuda.stream(schedule_stream):
-          if can_use_placeholder:
-            with stage("stage::LLMEngine.step_overlap.schedule_placeholder"):
-              batch = self.scheduler.schedule(self.model_runner.device, skip_decode_input_ids=True)
-          else:
-            with stage("stage::LLMEngine.step_overlap.schedule"):
-              batch = self.scheduler.schedule(self.model_runner.device, skip_decode_input_ids=False)
-      else:
-        if can_use_placeholder:
-          with stage("stage::LLMEngine.step_overlap.schedule_placeholder"):
-            batch = self.scheduler.schedule(self.model_runner.device, skip_decode_input_ids=True)
-        else:
-          with stage("stage::LLMEngine.step_overlap.schedule"):
-            batch = self.scheduler.schedule(self.model_runner.device, skip_decode_input_ids=False)
-    except Exception as exc:
-      log_inference_crash(
-        exc, scheduler=self.scheduler, model_runner=self.model_runner, stage="step_overlap.schedule"
-      )
-      raise
-
-    # ===================================================================
-    # Phase 3.5: 检测连续 prefill，决定是否禁用 overlap (SGLang 风格)
-    #
-    # 连续两个 prefill/extend batch 会禁用 overlap 以优化 TTFT：
-    # - 第一个 prefill batch 的用户希望尽快看到首个 token
-    # - 禁用 overlap 后，process(N-1) 在 forward(N) 之前完成
-    # - 这样 batch N-1 的首个 token 更早返回给用户
-    # ===================================================================
-    disable_overlap_for_batch = self._is_disable_overlap_for_batch(batch)
-
-    if disable_overlap_for_batch and self.overlap_executor.has_pending():
-      # 连续 prefill 或其他禁用场景：立即处理上一批结果
-      with stage("stage::LLMEngine.step_overlap.process_consecutive_prefill"):
-        try:
-          step_out = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-        except Exception as exc:
-          log_inference_crash(
-            exc, scheduler=self.scheduler, model_runner=self.model_runner,
-            stage="step_overlap.process_consecutive_prefill",
-          )
-          raise
-        if step_out:
-          if pending_step_out is None:
-            pending_step_out = step_out
-          else:
-            # 合并结果（不应该发生，但防御性处理）
-            pending_step_out.outputs.extend(step_out.outputs)
-
-    # ===================================================================
-    # Phase 4: run_async — 尽快把 forward(N) 交给 GPU
-    # ===================================================================
-    # IMPORTANT: avoid GPU sync here (e.g. `(batch.input_ids < 0).any()`),
-    # otherwise we will block the CPU scheduler on a CUDA reduction and
-    # destroy overlap. Let the scheduler mark placeholder usage explicitly.
-    use_placeholder = bool(can_use_placeholder and batch is not None and batch.uses_placeholder)
-
-    current_record = None
-    current_forward_batch = None
-
-    if batch is not None and len(batch.reqs) > 0:
-      # forward_batch_init 也在 schedule_stream 上执行（构建元数据）
-      schedule_stream = getattr(self.overlap_executor, "schedule_stream", None)
-      try:
-        if schedule_stream is not None:
-          with torch.cuda.stream(schedule_stream):
-            with stage("stage::LLMEngine.step_overlap.forward_batch_init"):
-              current_forward_batch = ForwardBatch.init_new(batch, self.model_runner.attn_backend)
-        else:
-          with stage("stage::LLMEngine.step_overlap.forward_batch_init"):
-            current_forward_batch = ForwardBatch.init_new(batch, self.model_runner.attn_backend)
-
-        with stage("stage::LLMEngine.step_overlap.run_forward_async"):
-          current_record = self.overlap_executor.run_forward_async(
-            batch,
-            current_forward_batch,
-            self.model_runner,
-            use_placeholder=use_placeholder,
-          )
-      except Exception as exc:
-        log_inference_crash(
-          exc,
-          scheduler=self.scheduler,
-          model_runner=self.model_runner,
-          forward_batch=current_forward_batch,
-          scheduled_batch=batch,
-          stage="step_overlap.forward_init/run_forward_async",
-        )
-        raise
-
-      if not batch.forward_mode.is_decode():
-        # Propagate placeholder metadata for the next schedule() call.
-        # This is "scheduler-side" CUDA work; keep it on schedule_stream to avoid
-        # accidental default-stream serialization with compute.
-        schedule_stream = getattr(self.overlap_executor, "schedule_stream", None)
-        if schedule_stream is not None:
-          with torch.cuda.stream(schedule_stream):
-            self._propagate_future_to_running_batch(batch)
-        else:
-          self._propagate_future_to_running_batch(batch)
-
-    # ===================================================================
-    # Phase 5: Placeholder 路径 — GPU 启动后处理 N-1
-    #
-    # 此时 GPU 正在执行 forward(N)+sample(N)（如果无 vocab_mask）
-    # 或 forward(N)（如果有 vocab_mask）。
-    # CPU 并行处理 N-1 的结果，实现真正的 overlap。
-    #
-    # 注意：如果 disable_overlap_for_batch=True，Phase 3.5 已经处理过，这里跳过
-    # ===================================================================
-    if (
-      can_use_placeholder and not disable_overlap_for_batch and self.overlap_executor.has_pending()
-    ):
-      with stage("stage::LLMEngine.step_overlap.process_overlap"):
-        try:
-          pending_step_out = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-        except Exception as exc:
-          log_inference_crash(
-            exc, scheduler=self.scheduler, model_runner=self.model_runner,
-            stage="step_overlap.process_overlap",
-          )
-          raise
-
-    # 收集 pending 处理结果
-    if pending_step_out is not None:
-      outputs.extend(pending_step_out.outputs)
-      num_prefill += pending_step_out.num_prefill_tokens
-      num_decode += pending_step_out.num_decode_tokens
-      prefill_prefix_lens.update(pending_step_out.prefill_prefix_lens)
-      prefill_extend_lens.update(pending_step_out.prefill_extend_lens)
-
-    # ===================================================================
-    # Phase 4.5: vocab mask generate (CPU-heavy) + launch sample (GPU-heavy)
-    #
-    # Only executed when vocab_mask_fn is configured (grammar-constrained sampling).
-    # This stage is intentionally after processing (N-1) so any per-request
-    # grammar state updates can be reflected in the sampling mask for batch N.
-    # ===================================================================
-    if batch is not None and len(batch.reqs) > 0 and current_record is not None:
-      vocab_mask = None
-      with stage("stage::LLMEngine.step_overlap.vocab_mask_generate"):
-        if current_forward_batch is not None:
-          vocab_mask = self._build_vocab_mask(current_forward_batch)
-          if vocab_mask is not None:
-            # Transfer the mask on schedule_stream so forward_stream can wait on it.
-            if getattr(self.overlap_executor, "schedule_stream", None) is not None:
-              with torch.cuda.stream(self.overlap_executor.schedule_stream):
-                vocab_mask = vocab_mask.to(self.model_runner.device, non_blocking=True)
-            else:
-              vocab_mask = vocab_mask.to(self.model_runner.device, non_blocking=True)
-
-      with stage("stage::LLMEngine.step_overlap.launch_sample"):
-        try:
-          current_record = self.overlap_executor.run_sample_async(
-            record=current_record,
-            model_runner=self.model_runner,
-            vocab_mask=vocab_mask,
-          )
-        except Exception as exc:
-          log_inference_crash(
-            exc,
-            scheduler=self.scheduler,
-            model_runner=self.model_runner,
-            forward_batch=current_forward_batch,
-            scheduled_batch=batch,
-            stage="step_overlap.run_sample_async",
-          )
-          raise
-
-    # Non-overlap mode: process immediately
-    if batch is not None and current_record is not None:
-      if not getattr(self.overlap_executor, "enable_overlap", True):
-        try:
-          step_out = self._process_overlap_result(current_record.batch, current_record.batch_result)
-        except Exception as exc:
-          log_inference_crash(
-            exc,
-            scheduler=self.scheduler,
-            model_runner=self.model_runner,
-            forward_batch=current_forward_batch,
-            scheduled_batch=current_record.batch,
-            stage="step_overlap.process_immediate",
-          )
-          raise
-        if step_out:
-          outputs.extend(step_out.outputs)
-          num_prefill += step_out.num_prefill_tokens
-          num_decode += step_out.num_decode_tokens
-          prefill_prefix_lens.update(step_out.prefill_prefix_lens)
-          prefill_extend_lens.update(step_out.prefill_extend_lens)
-
-    # 确保 overlap 被禁用或无 batch 时不堆积 pending
-    if (not self.config.enable_overlap or batch is None) and self.overlap_executor.has_pending():
-      with stage("stage::LLMEngine.step_overlap.sync_pending"):
-        while self.overlap_executor.has_pending():
-          try:
-            step_out = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-          except Exception as exc:
-            log_inference_crash(
-              exc,
-              scheduler=self.scheduler,
-              model_runner=self.model_runner,
-              scheduled_batch=batch,
-              stage="step_overlap.sync_pending",
-            )
-            raise
-          if step_out:
-            outputs.extend(step_out.outputs)
-            num_prefill += step_out.num_prefill_tokens
-            num_decode += step_out.num_decode_tokens
-            prefill_prefix_lens.update(step_out.prefill_prefix_lens)
-            prefill_extend_lens.update(step_out.prefill_extend_lens)
-
-    # Drain deferred releases only after the current batch has already launched
-    # its sample/copy work. Cache state must be fresh before the next schedule(),
-    # but it does not need to block this step's launch path.
-    if getattr(self.scheduler, "pending_release_reqs", None):
-      with stage("stage::LLMEngine.step_overlap.drain_pending_releases"):
-        self.scheduler.drain_pending_releases()
-
-    self._last_batch = batch
-
-    return StepOutput(
-      outputs=outputs,
-      num_prefill_tokens=num_prefill,
-      num_decode_tokens=num_decode,
-      prefill_prefix_lens=prefill_prefix_lens,
-      prefill_extend_lens=prefill_extend_lens,
-    )
-
-  def generate(
-    self,
-    prompts: Union[List[str], List[List[int]]],
-    sampling_params: Union[SamplingParams, List[SamplingParams]] = None,
-    use_tqdm: bool = True,
-  ) -> List[Dict[str, Any]]:
-    """
-    批量生成文本（阻塞式）
-
-    等待所有请求完成后返回结果。
-    如需流式输出，请使用 stream_generate()。
-
-    Args:
-        prompts: 输入 prompts
-        sampling_params: 采样参数
-        use_tqdm: 是否显示进度条
-
-    Returns:
-        生成结果列表，每个元素包含 text 和 token_ids
-    """
-    if not self._started:
-      self.start()
-
-    # 归一化输入
-    if isinstance(prompts, str):
-      prompts = [prompts]
-    elif isinstance(prompts, list) and len(prompts) > 0 and isinstance(prompts[0], int):
-      prompts = [prompts]
-
-    if sampling_params is None:
-      sampling_params = SamplingParams()
-    if not isinstance(sampling_params, list):
-      sampling_params = [sampling_params] * len(prompts)
-
-    pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True) if use_tqdm else None
-
-    # 清理上一轮残留的 running_batch（overlap 延迟处理可能留下 stale finished reqs，
-    # 导致 _append_running_batch_metadata 的 torch.cat device 不匹配）。
-    self.scheduler._filter_batch(self.scheduler.running_batch)
-    if not self.scheduler.running_batch.reqs:
-      self.scheduler.running_batch.req_pool_indices = None
-      self.scheduler.running_batch.seq_lens = None
-      self.scheduler.running_batch.seq_lens_cpu = None
-      self.scheduler.running_batch.output_ids = None
-
-    # 添加所有请求（batch tokenize）
-    self.add_requests(prompts, sampling_params)
-
-    # 收集结果
-    results: Dict[int, Dict[str, Any]] = {}
-    request_ids = []
-    decode_throughput = 0.0
-
-    while not self.is_finished():
-      t = perf_counter()
-      step_output = self.step_overlap()
-      step_time = max(perf_counter() - t, 1e-9)
-
-      if pbar:
-        if step_output.num_decode_tokens > 0:
-          decode_throughput = step_output.num_decode_tokens / step_time
-        pbar.set_postfix(
-          {
-            "Decode": f"{int(decode_throughput)}tok/s",
-          }
-        )
-
-      for output in step_output.outputs:
-        if output.request_id not in results:
-          results[output.request_id] = {
-            "text": "",
-            "token_ids": [],
-            "request_id": output.request_id,
-          }
-          request_ids.append(output.request_id)
-
-        results[output.request_id]["text"] += output.delta_text
-        results[output.request_id]["token_ids"] = output.output_token_ids
-
-        if output.finished and pbar:
-          pbar.update(1)
-
-    # Flush any remaining pending batches from overlap executor
-    while self.overlap_executor.has_pending():
-      try:
-        step_output = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-      except Exception as exc:
-        log_inference_crash(
-          exc, scheduler=self.scheduler, model_runner=self.model_runner, stage="generate.flush_pending"
-        )
-        raise
-      if step_output:
-        for output in step_output.outputs:
-          if output.request_id not in results:
-            results[output.request_id] = {
-              "text": "",
-              "token_ids": [],
-              "request_id": output.request_id,
-            }
-            request_ids.append(output.request_id)
-          results[output.request_id]["text"] += output.delta_text
-          results[output.request_id]["token_ids"] = output.output_token_ids
-          if output.finished and pbar:
-            pbar.update(1)
-
-    if pbar:
-      pbar.close()
-
-    # 非流式：每步跳过了 detok，这里对每个请求的 output_token_ids 一次性 decode。
-    # 总开销 O(sum seq_len)（每请求一次），远小于每步 decode 的 O(seq_len × num_steps)。
-    if not self._streaming:
-      for rid in request_ids:
-        entry = results[rid]
-        toks = entry["token_ids"]
-        entry["text"] = self.detokenizer._decode(list(toks)) if toks else ""
-
-    # 按请求 ID 顺序返回结果
-    return [results[rid] for rid in sorted(request_ids)]
-
-  # ========== process helper function ============
-  def _process_overlap_result(self, batch: ScheduledBatch, result: BatchResult) -> StepOutput:
-    """
-    处理 overlap 执行中的单个 batch 结果
-
-    作为 OverlapExecutor.process_pending_batch 的回调函数。
-    """
-    # 处理结果并增量解码
-    outputs = self._process_step_result(batch, result)
-
-    # 统计 token 数
-    num_prefill = 0
-    num_decode = 0
-    prefill_prefix_lens: Dict[int, int] = {}
-    prefill_extend_lens: Dict[int, int] = {}
-
-    decode_req_set = set()
-    if batch.decoding_reqs:
-      decode_req_set = {id(r) for r in batch.decoding_reqs}
-
-    if batch.forward_mode.is_extend():
-      if batch.prefix_lens and batch.extend_lens:
-        for req, pre_len, ext_len in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
-          if id(req) in decode_req_set:
-            num_decode += 1
-          else:
-            num_prefill += ext_len
-            prefill_prefix_lens[int(req.req_id)] = int(pre_len)
-            prefill_extend_lens[int(req.req_id)] = int(ext_len)
-      else:
-        num_prefill = sum(batch.extend_lens) if batch.extend_lens else 0
-    elif batch.forward_mode.is_decode():
-      num_decode = len(batch.reqs)
-
-    return StepOutput(
-      outputs=outputs,
-      num_prefill_tokens=num_prefill,
-      num_decode_tokens=num_decode,
-      prefill_prefix_lens=prefill_prefix_lens,
-      prefill_extend_lens=prefill_extend_lens,
-    )
-
-  def _propagate_future_to_running_batch(self, batch: ScheduledBatch) -> None:
-    """
-    将非 DECODE batch 上的 output_ids (future placeholder) 传播回 running_batch。
-
-    DECODE batch 就是 running_batch 本身，run_batch_async 直接写入 output_ids。
-    但 EXTEND / MIXED batch 是新建对象，需要把 batch.output_ids 中 decode 请求对应的 future indices
-    以及新加入 running_batch 的 extend 请求的 future indices 传播回 running_batch.output_ids。
-    这样下一轮 schedule(N+1) 可以从 running_batch.output_ids 获取 placeholder。
-
-    对于纯 EXTEND batch（chunked_prefill=False），batch 仅包含新 prefill 请求。
-    此时 running_batch 中的旧 decode 请求不在 batch 中，但它们在 running_batch.output_ids
-    中的旧 future indices 仍然有效（FutureMap 循环 buffer 空间足够），需要保留。
-    """
-    running_batch = self.scheduler.running_batch
-    if batch.output_ids is None or len(running_batch.reqs) == 0:
-      running_batch.output_ids = None
-      return
-
-    # Save old output_ids before overwriting.
-    # _get_new_batch_prefill appends new reqs to running_batch, so:
-    #   running_batch.reqs = [old_surviving_reqs..., new_prefill_reqs...]
-    #   old_output_ids corresponds to old_surviving_reqs (same order, post-_filter_batch)
-    old_output_ids = running_batch.output_ids
-
-    # Build a CPU-side map from running_batch order -> batch indices.
-    # Avoid Python for-loop driving per-element GPU writes; do one masked gather on GPU.
-    batch_req_map = {id(r): i for i, r in enumerate(batch.reqs)}
-    idx_in_batch = [batch_req_map.get(id(req), -1) for req in running_batch.reqs]
-
-    # Validate any "not-in-batch" entries can be sourced from old_output_ids.
-    if old_output_ids is None:
-      if any(i < 0 for i in idx_in_batch):
-        running_batch.output_ids = None
-        return
-    else:
-      old_len = int(old_output_ids.numel())
-      for i, idx in enumerate(idx_in_batch):
-        if idx < 0 and i >= old_len:
-          running_batch.output_ids = None
-          return
-
-    device = batch.output_ids.device
-    idx_cpu = torch.as_tensor(idx_in_batch, dtype=torch.int64)
-
-    # 快速路径：running_batch.reqs 与 batch.reqs 完全同序同集（decode 步的常见情况）。
-    # 此时无需 nonzero + masked gather，直接 clone 即可，省掉 2 次 nonzero + 多次
-    # index/empty kernel（profiler 显示这两步 nonzero+index 占 CPU ~31%）。
-    bs = len(running_batch.reqs)
-    if (
-      bs == len(batch.reqs)
-      and all(i == j for i, j in zip(idx_in_batch, range(bs)))
-    ):
-      running_batch.output_ids = batch.output_ids.clone()
-      return
-
-    idx_dev = idx_cpu.to(device, non_blocking=True)
-    in_batch = idx_dev >= 0
-
-    new_output_ids = torch.empty(
-      (bs,),
-      dtype=batch.output_ids.dtype,
-      device=device,
-    )
-
-    pos_in_batch = in_batch.nonzero(as_tuple=True)[0]
-    if pos_in_batch.numel() > 0:
-      src = idx_dev[pos_in_batch]
-      new_output_ids[pos_in_batch] = batch.output_ids[src]
-
-    pos_old = (~in_batch).nonzero(as_tuple=True)[0]
-    if pos_old.numel() > 0:
-      if old_output_ids is None:
-        running_batch.output_ids = None
-        return
-      new_output_ids[pos_old] = old_output_ids[pos_old]
-
-    running_batch.output_ids = new_output_ids
-
-  def _process_step_result(self, batch: ScheduledBatch, result: BatchResult) -> List[RequestOutput]:
-    """
-    处理单步推理结果，返回每个请求的增量输出
-
-    对于 chunked prefill 请求：
-    - 将已推理的 token 插入 radix cache（通过 update_unfinished_req_radix_cache）
-    - 不进行 output_ids 解码和 finished 判断
-    - 保持 is_chunked 标志直到完成所有 chunk
-    """
-    if batch is None or len(batch.reqs) == 0:
-      return []
-
-    next_token_ids = result.next_token_ids
-    if isinstance(next_token_ids, torch.Tensor):
-      # In overlap mode, next_token_ids is already on CPU (cloned from pinned buffer).
-      # Check device to avoid unnecessary .cpu() call which could disguise issues.
-      if next_token_ids.device.type != "cpu":
-        logger.debug(
-          "next_token_ids on %s (non-overlap path does .cpu() here)", next_token_ids.device
-        )
-        next_token_ids = next_token_ids.cpu()
-      next_token_ids = next_token_ids.tolist()
-
-    outputs = []
-    finished_req_ids = []
-
-    # Decode tokens in batch to reduce Python overhead.
-    active_reqs: List[Req] = []
-    active_req_ids: List[int] = []
-    active_token_ids: List[int] = []
-
-    for i, req in enumerate(batch.reqs):
-      # ============ Chunked Prefill 特殊处理 ============
-      # 对于未完成 prefill 的 chunked 请求，只更新 radix cache，
-      # 不进行 output_ids 解码和 finished 判断
-      if req.is_chunked:
-        # 将已推理的 token 插入 radix cache
-        # update_unfinished_req_radix_cache 会：
-        # 1. 将当前 fill_ids 对应的 KV 写入 radix cache
-        # 2. 恢复 fill_ids 为完整序列（origin_input_ids + output_ids），以便后续 chunk 正确切片
-        # 3. 释放之前的 req_pool_idx，已经写入了 radix cache
-        self.kv_cache_mgr.update_unfinished_req_radix_cache(req)
-        req.fill_ids = req.origin_input_ids + req.output_ids
-        self.kv_cache_mgr.request_pool.free([req.req_pool_idx])
-        req.req_pool_idx = -1
-        logger.debug(
-          f"Updated radix cache for chunked prefill req_id={req.req_id}, "
-          f"cache_protected_len={req.cache_protected_len}, "
-          f"prefix_indices={req.prefix_indices}, "
-          f"last_node={req.last_node}, "
-          f"req_pool_idx=" + str(req.req_pool_idx)
-          if req.req_pool_idx != -1
-          else "no req_pool_idx"
-        )
-        continue
-
-      # ============ 正常请求处理 ============
-      # overlap placeholder 路径下可能出现 "stale batch"：
-      # schedule(N) 先于 process(N-1)，导致已经在 (N-1) 结束的请求仍出现在 batch(N) 的 record 中。
-      # 这时必须跳过该请求，避免 output_ids 超过 max_tokens 或重复解码。
-      if req.finished:
-        continue
-
-      # BUG Fix: retract 后请求的 KV cache 已被释放，output_ids 已重置。
-      # schedule(N) 的 retract 先于 process(N-1)，此时不应追加 token
-      # 到已重置的 output_ids，否则下次 prefill 会包含孤立 token 导致乱码。
-      if req.is_retracted:
-        self.detokenizer.cleanup(req.req_id)
-        req.is_retracted = False
-        continue
-
-      token_id = next_token_ids[i]
-      req.append_output_token(token_id)
-
-      active_reqs.append(req)
-      active_req_ids.append(req.req_id)
-      active_token_ids.append(token_id)
-
-    if active_reqs:
-      eos_id = self.scheduler.eos_token_id
-      if self._streaming:
-        # 流式：每步 detokenize 产出 delta_text（O(seq_len)/step，流式必需）。
-        decoded = self.detokenizer.decode_batch(
-          req_ids=active_req_ids,
-          token_ids=active_token_ids,
-          eos_token_id=eos_id,
-          return_full_text=True,
-        )
-      else:
-        # 非流式：跳过每步 detok（仅用 token 判 eos/finished），结束时一次性 decode。
-        # decoded = [(delta_text, is_eos, full_text)]
-        decoded = [("", (tid == eos_id), "") for tid in active_token_ids]
-      for req, token_id, (delta_text, is_eos, full_text) in zip(
-        active_reqs, active_token_ids, decoded
-      ):
-        # 检查是否达到最大 token 数
-        if req.ignore_eos:
-          is_eos = False
-        is_finished = is_eos or len(req.output_ids) >= req.max_tokens
-        finish_reason = None
-
-        if is_finished:
-          # flush() is typically a no-op after decode(); keep for safety.
-          delta_text += self.detokenizer.flush(req.req_id)
-
-          req.finished = True
-          if is_eos:
-            finish_reason = "eos"
-            req.finished_reason = "eos"
-          else:
-            finish_reason = "max_tokens"
-            req.finished_reason = "max_tokens"
-          finished_req_ids.append(req.req_id)
-
-        outputs.append(
-          RequestOutput(
-            request_id=req.req_id,
-            delta_text=delta_text,
-            full_text=full_text,
-            token_id=token_id,
-            output_token_ids=req.output_ids,
-            finished=is_finished,
-            finish_reason=finish_reason,
-          )
-        )
-        if is_finished:
-          # Drop detokenizer state to reduce per-step CPU/memory overhead.
-          self.detokenizer.cleanup(req.req_id)
-
-    # 处理完成的请求
-    self.scheduler._handle_finished_requests(batch, finished_req_ids)
-
-    return outputs
+    return self._cpp_step(self.config.enable_overlap)
 
   def is_finished(self) -> bool:
-    """检查是否所有请求都已完成"""
-    return not self.scheduler.has_unfinished()
+    return self._pending_requests.empty() and self.control_plane.idle()
 
-  # =========== start and stop ========
+  def cancel_request(self, request_id: int) -> None:
+    req = self._req_by_id[request_id]
+    if not req.finished:
+      self.control_plane.cancel(request_id)
+      req.finished, req.finished_reason = True, "cancelled"
+      self.detokenizer.cleanup(request_id)
+
+  @staticmethod
+  def _normalize(prompts, sampling_params):
+    if isinstance(prompts, str) or (prompts and isinstance(prompts[0], int)):
+      prompts = [prompts]
+    params = sampling_params or SamplingParams()
+    if not isinstance(params, list):
+      params = [params] * len(prompts)
+    return prompts, params
+
+  def generate(self, prompts, sampling_params=None, use_tqdm=True):
+    self.start()
+    prompts, params = self._normalize(prompts, sampling_params)
+    ids = self.add_requests(prompts, params)
+    results = {}
+    bar = tqdm(total=len(ids), desc="Generating", dynamic_ncols=True) if use_tqdm else None
+    try:
+      while not self.is_finished():
+        for output in self.step_overlap().outputs:
+          if output.finished and output.request_id in ids:
+            results[output.request_id] = {
+              "request_id": output.request_id,
+              "token_ids": output.output_token_ids,
+              "text": self.detokenizer._decode(output.output_token_ids),
+            }
+            if bar:
+              bar.update(1)
+    finally:
+      if bar:
+        bar.close()
+    return [results[rid] for rid in ids]
+
+  def stream_generate(self, prompts, sampling_params=None):
+    self.start()
+    prompts, params = self._normalize(prompts, sampling_params)
+    self.add_requests(prompts, params)
+    self._streaming = True
+    try:
+      while not self.is_finished():
+        yield from self.step_overlap().outputs
+    finally:
+      self._streaming = False
+
   def start(self):
-    """启动引擎"""
-    if self._started:
-      return
-
-    self._started = True
-    logger.info("Engine started")
+    if not self._started:
+      raise RuntimeError("engine was stopped; construct a new LLMEngine")
 
   def stop(self):
-    """停止引擎"""
     if not self._started:
       return
-
-    logger.info("Stopping engine...")
-    # 单进程模式
-    if hasattr(self, "model_runner"):
-      # ModelRunner currently has no IPC; just drop the reference
-      del self.model_runner
-
-    for p in self.ps:
-      p.join()
-
+    plane = getattr(self, "control_plane", None)
+    with self._request_lock:
+      self._closing = True
+    if plane is not None:
+      plane.close()
+    manager = getattr(self, "kv_cache_mgr", None)
+    state_pool = getattr(manager, "state_pool", None)
+    if state_pool is not None:
+      state_pool.set_evict_hook(None)
+    self.control_plane = None
+    self.model_runner = None
+    self.kv_cache_mgr = None
+    self._unified_pool = None
+    self._unified_state_pool = None
+    self._unified_kv_views = None
+    clear_quant_weight_cache()
+    for request in self._req_by_id.values():
+      if not request.finished:
+        request.finished = True
+        request.finished_reason = 'cancelled'
+    while not self._pending_requests.empty():
+      self._pending_requests.get_nowait()
     self._started = False
-    logger.info("Engine stopped")
+    atexit.unregister(self.stop)
+    del plane, manager, state_pool
+    gc.collect()
+    torch.cuda.empty_cache()
 
   def __enter__(self):
     self.start()
@@ -1305,102 +978,3 @@ class LLMEngine:
 
   def __exit__(self, exc_type, exc_val, exc_tb):
     self.stop()
-
-  # ================= for test =================
-  def add_request(
-    self,
-    prompt: Union[str, List[int]],
-    sampling_params: Optional[SamplingParams] = None,
-  ) -> int:
-    """
-    添加请求到调度队列（非阻塞）
-
-    新请求会被添加到等待队列，不会阻塞当前正在进行的推理。
-    调用 step() 或 stream_generate() 来驱动推理。
-
-    Args:
-        prompt: 输入 prompt (文本或 token ids)
-        sampling_params: 采样参数
-
-    Returns:
-        request_id: 请求 ID，用于后续查询状态和结果
-    """
-    if sampling_params is None:
-      sampling_params = SamplingParams()
-
-    if isinstance(prompt, str):
-      with stage("stage::Tokenizer.encode_one"):
-        token_ids = self.prompt_tokenizer.encode_one(prompt)
-    else:
-      token_ids = prompt
-
-    req = Req(token_ids, sampling_params)
-    self.scheduler.add(req)
-    self._req_by_id[req.req_id] = req
-    return req.req_id
-
-  def stream_generate(
-    self,
-    prompts: Union[str, List[str], List[int], List[List[int]]],
-    sampling_params: Optional[Union[SamplingParams, List[SamplingParams]]] = None,
-  ) -> Generator[RequestOutput, None, None]:
-    """
-    流式生成接口（生成器）
-
-    每次 yield 一个请求的增量输出。可以在生成过程中通过
-    add_request() 添加新请求，新请求会被自动纳入调度。
-
-    Args:
-        prompts: 输入 prompts（支持单个或列表，文本或 token ids）
-        sampling_params: 采样参数
-
-    Yields:
-        RequestOutput: 每个请求的增量输出
-
-    Example:
-        >>> for output in engine.stream_generate(["Hello", "World"]):
-        ...   print(f"[{output.request_id}] {output.delta_text}", end="")
-        ...   if output.finished:
-        ...     print()
-    """
-    if not self._started:
-      self.start()
-
-    # 归一化输入`
-    if isinstance(prompts, str):
-      prompts = [prompts]
-    elif isinstance(prompts, list) and len(prompts) > 0 and isinstance(prompts[0], int):
-      prompts = [prompts]  # 单个 token ids 列表
-
-    if sampling_params is None:
-      sampling_params = SamplingParams()
-    if not isinstance(sampling_params, list):
-      sampling_params = [sampling_params] * len(prompts)
-
-    # 添加所有初始请求（batch tokenize）
-    self.add_requests(prompts, sampling_params)
-
-    # 流式：每步 detokenize 产出 delta_text
-    self._streaming = True
-    try:
-      # 持续推理直到所有请求完成
-      while self.scheduler.has_unfinished():
-        step_output = self.step_overlap()
-
-        for output in step_output.outputs:
-          yield output
-
-      # Flush any remaining pending batches from overlap executor
-      while self.overlap_executor.has_pending():
-        try:
-          step_output = self.overlap_executor.process_pending_batch(self._process_overlap_result)
-        except Exception as exc:
-          log_inference_crash(
-            exc, scheduler=self.scheduler, model_runner=self.model_runner, stage="stream_generate.flush_pending"
-          )
-          raise
-        if step_output:
-          for output in step_output.outputs:
-            yield output
-    finally:
-      self._streaming = False

@@ -47,7 +47,7 @@ def main():
     help="Maximum number of sequences in a batch",
   )
   parser.add_argument(
-    "--max-model-len",
+    "--max-context-len",
     type=int,
     default=512,
     help="Maximum model context length",
@@ -56,7 +56,7 @@ def main():
 
   print(f"Loading model: {args.model}")
   print(f"Max sequences: {args.max_num_seqs}")
-  print(f"Max model length: {args.max_model_len}")
+  print(f"Max context length: {args.max_context_len}")
   print("-" * 50)
 
   # 测试 prompts
@@ -76,9 +76,8 @@ def main():
   # LLMEngine 接受 model 作为第一个参数，其他配置通过 kwargs 传入
   with LLMEngine(
     model=args.model,
-    use_multiprocess=False,
     max_num_seqs=args.max_num_seqs,
-    max_model_len=args.max_model_len,
+    max_context_len=args.max_context_len,
   ) as engine:
     print(f"\nGenerating responses for {len(prompts)} prompts...\n")
 
@@ -109,9 +108,8 @@ def test_step_by_step(model_path: str):
 
   engine = LLMEngine(
     model=model_path,
-    use_multiprocess=False,
     max_num_seqs=2,
-    max_model_len=256,
+    max_context_len=256,
   )
   engine.start()
 

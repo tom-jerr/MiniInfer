@@ -1,4 +1,4 @@
-from .base import PretrainedConfig
+from .base import PretrainedConfig, rope_theta_from_hf
 
 
 class Qwen3Config(PretrainedConfig):
@@ -81,7 +81,7 @@ class Qwen3Config(PretrainedConfig):
       max_position_embeddings=hf_config.max_position_embeddings,
       initializer_range=getattr(hf_config, "initializer_range", 0.02),
       rms_norm_eps=hf_config.rms_norm_eps,
-      rope_theta=hf_config.rope_theta,
+      rope_theta=rope_theta_from_hf(hf_config, default=1000000.0),
       rope_scaling=getattr(hf_config, "rope_scaling", None),
       attention_bias=getattr(hf_config, "attention_bias", False),
       attention_dropout=getattr(hf_config, "attention_dropout", 0.0),

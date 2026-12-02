@@ -11,15 +11,15 @@ KV Cache Manager 单元测试
 
 import pytest
 import torch
-from engine.scheduler_batch import Req, ScheduledBatch
-from kvcache.memory_pool import (
+from miniinfer.scheduler.scheduler_batch import Req, ScheduledBatch
+from miniinfer.kvcache.memory_pool import (
   TokenAllocator,
   RequestPool,
   MHAKVCacheStorage,
   PagedTokenAllocator,
 )
-from kvcache.radix_cache import RadixCache
-from kvcache.kv_cache_manager import KVCacheManager
+from miniinfer.kvcache.radix_cache import RadixCache
+from miniinfer.kvcache.kv_cache_manager import KVCacheManager
 
 
 # ============== 测试配置 ==============
@@ -363,13 +363,14 @@ class TestPagedTokenAllocator:
     # consume page 1 so decoding will use next free page
     paged_allocator.free_pages = paged_allocator.free_pages[1:]
 
-    seq_lens = torch.tensor([PAGE_SIZE + 1], dtype=torch.int64, device=DEVICE)
-    last_loc = torch.tensor([PAGE_SIZE * 2 - 1], dtype=torch.int64, device=DEVICE)  # end of page 1
+    # 页 1 已满：resident 长度是页整数倍 ⇒ 下一个 token 必须开新页
+    seq_lens = torch.tensor([PAGE_SIZE], dtype=torch.int64, device=DEVICE)
+    last_loc = torch.tensor([PAGE_SIZE * 2 - 1], dtype=torch.int64, device=DEVICE)  # 页 1 的末格
     out = paged_allocator.alloc_pages_decode(seq_lens, seq_lens.cpu(), last_loc)
 
     assert out.numel() == 1
     assert out[0].item() % PAGE_SIZE == 0  # new page start
-    assert paged_allocator.available_size() == 2 * PAGE_SIZE  # one page consumed from three
+    assert paged_allocator.available_size() == 2 * PAGE_SIZE  # 三页里消耗一页
     _print_pages("alloc_decode_new_page", out.cpu())
 
 
@@ -530,8 +531,9 @@ class TestPagedKVCacheManager:
     req_base.req_id = req_base.req_pool_idx
     manager.release_request(req_base, is_insert=True)
 
-    # one page occupied by radix cache, two pages free
-    assert manager.available_tokens() == PAGE_SIZE * 2
+    # 一个页被 radix 持有：前缀可被淘汰 ⇒ 计入 available_tokens（但物理上仍被占）
+    assert manager.token_allocator.available_size() == PAGE_SIZE * 2
+    assert manager.available_tokens() == PAGE_SIZE * 3
 
     # second request reuses the cached page and extends by 16 tokens
     req_hit = Req(list(range(PAGE_SIZE)) + list(range(1000, 1016)))
@@ -549,7 +551,12 @@ class TestPagedKVCacheManager:
 
     manager.release_request(req_hit, is_insert=True)
 
-    # radix cache keeps two pages cached, leaving exactly one free page
-    assert manager.available_tokens() == PAGE_SIZE
+    # 释放归还的是**请求**那一份锁（prefix_for_waiting_req 拿的）；测试手动加的那份还在
+    assert manager.prefix_cache.protected_size() == PAGE_SIZE
+    manager.prefix_cache.dec_lock_ref(req_hit.last_node)
+
+    # 半页（16 token）归还给分配器：radix 只拥有整页；此时容量 = 空闲 2 页 + 可淘汰 1 页
+    assert manager.token_allocator.available_size() == PAGE_SIZE * 2
+    assert manager.available_tokens() == PAGE_SIZE * 3
     assert manager.prefix_cache.protected_size() == 0
     assert req_hit.last_node.lock_ref == 0

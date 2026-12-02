@@ -16,8 +16,8 @@ from miniinfer.layers import (
   VocabEmbedding,
   get_activation,
   get_attention,
-  linear,
 )
+from miniinfer.layers.linear import linear
 from miniinfer.config.model.qwen2 import Qwen2Config
 from miniinfer.loader.weight import WeightLoaderMixin
 
@@ -84,11 +84,11 @@ class Qwen2Attention(nn.Module, WeightLoaderMixin):
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
   ) -> torch.Tensor:
-    qkv = self.qkv_proj(hidden_states)
+    qkv = linear(hidden_states, self.qkv_proj.weight, self.qkv_proj.bias, kind="qkv")
     q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
     q, k = self.rope(positions, q, k)
     attn_output = self.attn(q, k, v, forward_batch)
-    output = self.o_proj(attn_output)
+    output = linear(attn_output, self.o_proj.weight, kind="dense")
     return output
 
 
@@ -119,9 +119,9 @@ class Qwen2MLP(nn.Module, WeightLoaderMixin):
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     # 融合投影 + 拆分
-    gate_up = self.gate_up_proj(x)
+    gate_up = linear(x, self.gate_up_proj.weight, kind="dense")
     output = self.act_fn(gate_up)
-    down = self.down_proj(output)
+    down = linear(output, self.down_proj.weight, kind="dense")
     return down
 
 

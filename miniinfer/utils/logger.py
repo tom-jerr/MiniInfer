@@ -6,8 +6,8 @@ comparable with nano-vllm / vLLM::
     (EngineCore pid=12345) INFO  06-17 15:02:00 [model_runner.py:450]
         Starting to load model /root/models/Qwen3-0.6B...
 
-The leading ``(Role pid=PID)`` prefix is added per-process so multi-process
-setups (overlap workers / TP ranks) stay distinguishable in a single stream.
+The leading ``(Role pid=PID)`` prefix is added per-process so side-by-side runs
+(and any future multi-process setup) stay distinguishable in a single stream.
 
 Color
 -----

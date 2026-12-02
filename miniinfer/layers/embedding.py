@@ -29,7 +29,9 @@ class VocabEmbedding(nn.Module, WeightLoaderMixin):
   def as_linear(self, x: torch.Tensor) -> torch.Tensor:
     # for LM Head usage
     assert self.weight is not None, "Weight must be loaded before as_linear pass."
-    return linear(x, self.weight)
+    return linear(
+      x, self.weight, kind="head", weight_scale=getattr(self, "weight_scale", None)
+    )
 
 
 class LMHead(VocabEmbedding):

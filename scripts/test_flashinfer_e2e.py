@@ -33,7 +33,6 @@ def main():
       attention_backend=args.backend,
       page_size=args.page_size,
       max_num_seqs=16,
-      trust_remote_code=True,
     )
   except Exception as e:
     print(f"Failed to initialize engine: {e}")

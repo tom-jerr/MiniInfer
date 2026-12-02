@@ -1,3 +1,0 @@
-[submodule "third_party/braft"]
-	path = third_party/braft
-	url = https://github.com/baidu/braft.git

@@ -20,6 +20,7 @@ from miniinfer.layers import (
   RotaryEmbedding,
   VocabEmbedding,
 )
+from miniinfer.layers.linear import linear
 from miniinfer.loader.weight import WeightLoaderMixin
 from miniinfer.scheduler.scheduler_batch import ForwardBatch
 from miniinfer.utils.profiler_utils import stage
@@ -94,7 +95,7 @@ class Qwen3Attention(nn.Module, WeightLoaderMixin):
     forward_batch: ForwardBatch,
   ) -> torch.Tensor:
     with stage("model::attention.qkv_proj"):
-      qkv = self.qkv_proj(hidden_states)
+      qkv = linear(hidden_states, self.qkv_proj.weight, kind="qkv")
       q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
     # QK-Norm: reshape 到 per-head 后做 RMSNorm，再 reshape 回来
@@ -110,7 +111,7 @@ class Qwen3Attention(nn.Module, WeightLoaderMixin):
     with stage("model::attention.flash_attn"):
       attn_output = self.attn(q, k, v, forward_batch)
     with stage("model::attention.o_proj"):
-      output = self.o_proj(attn_output)
+      output = linear(attn_output, self.o_proj.weight, kind="dense")
     return output
 
 
@@ -139,11 +140,11 @@ class Qwen3MLP(nn.Module, WeightLoaderMixin):
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     with stage("model::mlp.gate_up_proj"):
-      gate_up = self.gate_up_proj(x)
+      gate_up = linear(x, self.gate_up_proj.weight, kind="dense")
     with stage("model::mlp.activation"):
       output = self.act_fn(gate_up)
     with stage("model::mlp.down_proj"):
-      down = self.down_proj(output)
+      down = linear(output, self.down_proj.weight, kind="dense")
     return down
 
 

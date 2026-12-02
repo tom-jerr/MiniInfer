@@ -4,7 +4,7 @@ from transformers import Qwen2Config as HFQwen2Config, Qwen2Model as HFQwen2Mode
 from miniinfer.models.fused_qwen2 import Qwen2Model
 from miniinfer.loader.weight import _merge_state_dict
 from miniinfer.config.model.qwen2 import Qwen2Config
-from ..utils import assert_allclose
+from ..utils import assert_allclose, create_simple_forward_batch
 
 
 @pytest.fixture
@@ -47,9 +47,20 @@ def test_qwen2_load_weights_precision(model_setup):
   batch_size = 2
   seq_len = 32
   input_ids = torch.randint(0, 1000, (batch_size, seq_len)).to(device)
+  positions = torch.arange(seq_len, device=device).repeat(batch_size)
+  forward_batch = create_simple_forward_batch(
+    batch_size=batch_size,
+    seq_len=seq_len,
+    input_ids=input_ids,
+    positions=positions,
+    device=device,
+    use_causal_mask=True,
+  )
 
   with torch.no_grad():
     hf_output = hf_model(input_ids).last_hidden_state
-    custom_output = custom_model(input_ids).last_hidden_state
+    custom_output = custom_model(
+      input_ids=input_ids, positions=positions, forward_batch=forward_batch
+    ).reshape(batch_size, seq_len, -1)
 
   assert_allclose(custom_output, hf_output, precision=torch.float16, rtol=0.05, atol=0.005)

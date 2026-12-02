@@ -15,6 +15,17 @@ from .fused_qwen3 import (
   Qwen3Model,
   Qwen3TransformerBlock,
 )
+from .fused_qwen3_5 import (
+  Qwen35Attention,
+  Qwen35Cache,
+  Qwen35DecoderLayer,
+  Qwen35ForCausalLM,
+  Qwen35ForCausalLMWithState,
+  Qwen35GatedDeltaNet,
+  Qwen35Model,
+  Qwen35RMSNorm,
+  Qwen35RMSNormGated,
+)
 from .fused_qwen3_moe import (
   Qwen3MoeDecoderLayer,
   Qwen3MoeForCausalLM,
@@ -34,6 +45,15 @@ __all__ = [
   "Qwen3MLP",
   "Qwen3Model",
   "Qwen3TransformerBlock",
+  "Qwen35Attention",
+  "Qwen35Cache",
+  "Qwen35DecoderLayer",
+  "Qwen35ForCausalLM",
+  "Qwen35ForCausalLMWithState",
+  "Qwen35GatedDeltaNet",
+  "Qwen35Model",
+  "Qwen35RMSNorm",
+  "Qwen35RMSNormGated",
   "Qwen3MoeDecoderLayer",
   "Qwen3MoeForCausalLM",
   "Qwen3MoeModel",

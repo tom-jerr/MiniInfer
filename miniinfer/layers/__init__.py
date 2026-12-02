@@ -5,17 +5,12 @@ __all__ = [
   "causal_mask",
   "AttentionImpl",
   "AttentionBackend",
-  "FlashAttention2Backend",
-  "FlashAttention2Metadata",
-  "FlashAttention3Backend",
-  "FlashAttention3Metadata",
   "VocabEmbedding",
   "LMHead",
   "linear",
   "softmax",
   "RMSNorm",
   "RotaryEmbedding",
-  # "make_sampler",
   "Sampler",
 ]
 
@@ -40,25 +35,6 @@ def __getattr__(name: str):
     from .attention_backend import AttentionBackend
 
     return AttentionBackend
-  if name in {
-    "FlashAttention2Backend",
-    "FlashAttention2Metadata",
-    "FlashAttention3Backend",
-    "FlashAttention3Metadata",
-  }:
-    from .attention_backend import (
-      FlashAttention2Backend,
-      FlashAttention2Metadata,
-      FlashAttention3Backend,
-      FlashAttention3Metadata,
-    )
-
-    return {
-      "FlashAttention2Backend": FlashAttention2Backend,
-      "FlashAttention2Metadata": FlashAttention2Metadata,
-      "FlashAttention3Backend": FlashAttention3Backend,
-      "FlashAttention3Metadata": FlashAttention3Metadata,
-    }[name]
   if name in {"VocabEmbedding", "LMHead"}:
     from .embedding import LMHead, VocabEmbedding
 

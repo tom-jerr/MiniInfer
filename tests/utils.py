@@ -1,5 +1,5 @@
 import huggingface_hub
-from layers.attention import scaled_dot_product_attention_grouped
+from miniinfer.layers.attention import scaled_dot_product_attention_grouped
 import numpy as np
 import torch
 

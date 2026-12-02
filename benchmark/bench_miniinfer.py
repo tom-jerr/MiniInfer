@@ -37,9 +37,8 @@ def main():
 
   engine = LLMEngine(
     model=args.model,
-    use_multiprocess=False,
     max_num_seqs=args.max_num_seqs,
-    max_model_len=args.max_model_len,
+    max_context_len=args.max_model_len,  # CLI 名沿用；EngineConfig 字段为 max_context_len
     attention_backend=args.attn_backend,
     page_size=args.page_size,
     enforce_eager=args.eager,

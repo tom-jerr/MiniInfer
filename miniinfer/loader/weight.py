@@ -36,7 +36,7 @@ from huggingface_hub import snapshot_download
 from tqdm.asyncio import tqdm
 
 # 延迟取 logger，避免 loader（被 layers/models 早期导入）与 miniinfer.utils
-# 之间的静态循环导入（utils/__init__ 会拉起 model_utils -> models）。
+# 之间的加载顺序耦合。
 def _log():
   from miniinfer.utils import get_logger
   return get_logger("miniinfer")

@@ -94,19 +94,21 @@ class SimpleMultiHeadAttention(nn.Module):
     N, L, _ = query.shape
     assert query.shape == key.shape == value.shape
     projection_q = (
-      linear(query, self.wq)
+      linear(query, self.wq, kind="qkv")
       .reshape(N, L, self.num_heads, self.head_dim)  # (N, L, H, D)
       .transpose(1, 2)  # (N, H, L, D), 每个头单独计算注意力
     )
-    projection_k = linear(key, self.wk).reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
+    projection_k = (
+      linear(key, self.wk, kind="qkv").reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
+    )
     projection_v = (
-      linear(value, self.wv).reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
+      linear(value, self.wv, kind="qkv").reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
     )
     x = scaled_dot_product_attention_simple(
       projection_q, projection_k, projection_v, self.scale, mask
     )  # (N, H, L, D)
     x = x.transpose(1, 2).reshape(N, L, self.num_heads * self.head_dim)  # (N, L, H*D)
-    return linear(x, self.wo)  # (N, L, E)
+    return linear(x, self.wo, kind="dense")  # (N, L, E)
 
 
 def causal_mask(L: int, S: int, dtype: torch.dtype, device) -> torch.Tensor:

@@ -97,4 +97,17 @@ class PretrainedConfig:
     return f"{self.__class__.__name__} {self.to_dict()}"
 
 
-__all__ = ["PretrainedConfig"]
+def rope_theta_from_hf(hf_config, default: float = 10000.0) -> float:
+  """读取 RoPE base，兼容 transformers 版本差异。
+
+  transformers 5.x 起 `rope_theta` 归入 `rope_parameters` 字典（顶层属性不再存在），
+  旧版本则是顶层属性；两者都读不到时用 family 默认值。
+  """
+  params = getattr(hf_config, "rope_parameters", None) or {}
+  if "rope_theta" in params:
+    return float(params["rope_theta"])
+  value = getattr(hf_config, "rope_theta", None)
+  return float(value) if value is not None else float(default)
+
+
+__all__ = ["PretrainedConfig", "rope_theta_from_hf"]

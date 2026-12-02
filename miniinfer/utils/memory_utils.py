@@ -5,7 +5,7 @@ from typing import Optional
 
 import torch
 
-from miniinfer.config.engine.config import EngineConfig
+from miniinfer.config.engine.config import EngineConfig, resolve_kv_cache_dtype
 from miniinfer.utils import get_logger
 
 logger = get_logger(__name__)
@@ -48,35 +48,48 @@ def get_available_gpu_memory(
 def get_kv_cache_bytes_per_token(
   config: EngineConfig,
   *,
+  layers: Optional[int] = None,
   log: Optional[logging.Logger] = None,
 ) -> int:
   """
   Compute KV cache bytes per token.
 
   KV cache size = 2 (K + V) × num_layers × num_kv_heads × head_dim × dtype_size
+
+  ``layers`` overrides the layer count: hybrid models (Qwen3.5) only keep paged
+  KV for their full-attention layers, so budgeting all layers would waste 4x.
   """
-  dtype_size = torch.tensor([], dtype=config.dtype).element_size()
-  # Qwen3 等模型有独立的 head_dim 配置，优先使用
+  # 存储精度可能与模型 dtype 不同（fp8 KV）：显存预算必须按实际存储算，
+  # 否则 fp8 下会少算一半 KV 容量。
+  kv_dtype = resolve_kv_cache_dtype(getattr(config, "kv_cache_dtype", "auto"), config.dtype)
+  dtype_size = torch.tensor([], dtype=kv_dtype).element_size()
+  # Qwen3.5 等多模态 checkpoint 的文本参数在 text_config 里；Qwen3 等模型有独立 head_dim
+  text_cfg = config.text_hf_config
   head_dim = getattr(
-    config.hf_config,
+    text_cfg,
     "head_dim",
-    config.hf_config.hidden_size // config.hf_config.num_attention_heads,
+    text_cfg.hidden_size // text_cfg.num_attention_heads,
   )
+  num_layers = int(layers) if layers else int(text_cfg.num_hidden_layers)
   bytes_per_token = (
     2
-    * config.hf_config.num_hidden_layers
-    * config.hf_config.num_key_value_heads
+    * num_layers
+    * text_cfg.num_key_value_heads
     * head_dim
     * dtype_size
   )
+  if kv_dtype == torch.int8:
+    # int8 KV 另有一张 fp32 scale 平面：每个 (token, kv_head) 行一个 absmax scale，
+    # K/V 各一份 ⇒ 每层多 2 * kv_heads * 4 字节。漏算会让预算超发（池建不起来或 OOM）。
+    bytes_per_token += 2 * num_layers * text_cfg.num_key_value_heads * 4
 
   (log or logger).info(
     "KV Cache per token: %d bytes (layers=%d, heads=%d, head_dim=%d, dtype=%s)",
     bytes_per_token,
-    config.hf_config.num_hidden_layers,
-    config.hf_config.num_key_value_heads,
+    num_layers,
+    text_cfg.num_key_value_heads,
     head_dim,
-    config.dtype,
+    kv_dtype,
   )
 
   return int(bytes_per_token)
@@ -88,6 +101,7 @@ def calc_max_total_tokens(
   reserved_ratio: float = 0.20,
   device: Optional[int] = None,
   gpu_memory_utilization: Optional[float] = None,
+  kv_layers: Optional[int] = None,
   log: Optional[logging.Logger] = None,
 ) -> int:
   """
@@ -103,8 +117,17 @@ def calc_max_total_tokens(
     else float(gpu_memory_utilization)
   )
   available_memory = get_available_gpu_memory(gpu_memory_utilization=util, device=device, log=log)
+  if available_memory <= 0:
+    # The utilization budget is already exceeded by what is resident (weights +
+    # other processes).  Clamping to the minimum here would hand the scheduler a
+    # 2-page pool, and its warmup would spin instead of failing.
+    raise RuntimeError(
+      f"no GPU memory left for the KV cache: gpu_memory_utilization={util:.2f} "
+      f"leaves {available_memory} bytes after the resident allocations; "
+      "lower the model footprint / free the GPU, or raise gpu_memory_utilization"
+    )
 
-  bytes_per_token = get_kv_cache_bytes_per_token(config, log=log)
+  bytes_per_token = get_kv_cache_bytes_per_token(config, layers=kv_layers, log=log)
   if bytes_per_token <= 0:
     (log or logger).error("bytes_per_token is 0, cannot calculate max_total_tokens")
     return 0

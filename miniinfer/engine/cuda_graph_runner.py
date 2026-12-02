@@ -8,7 +8,7 @@ kernel launch overhead. Follows SGLang-style implementation with:
 - Padding to nearest power-of-2 for non-power-of-2 batch sizes
 
 Usage:
-    runner = CudaGraphRunner(model, attn_backend, kv_cache_mgr, model_config, max_bs=256)
+    runner = CudaGraphRunner(model, attn_backend, kv_cache_mgr, max_batch_size=256)
     runner.warmup()  # Capture all graphs
     output = runner.replay(forward_batch)  # Run with CUDA graph
 """
@@ -21,13 +21,14 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from miniinfer.engine.graph_buckets import graph_bucket_sizes, padded_bucket
 from miniinfer.utils import get_logger
 from miniinfer.utils.profiler_utils import profile_methods
 
 if TYPE_CHECKING:
   from miniinfer.kvcache.kv_cache_manager import KVCacheManager
-  from miniinfer.layers.attention_backend.flashattention_backend import (
-    FlashAttention2Backend,
+  from miniinfer.layers.attention_backend.base_backend import (
+    AttentionBackend,
   )
   from miniinfer.models.base import BaseModelOutput
   from miniinfer.models.fused_qwen2 import Qwen2ForCausalLM
@@ -74,7 +75,7 @@ class CudaGraphRunner:
   def __init__(
     self,
     model: Qwen2ForCausalLM,
-    attn_backend: FlashAttention2Backend,
+    attn_backend: AttentionBackend,
     kv_cache_mgr: KVCacheManager,
     max_batch_size: int = 256,
     max_context_len: int = 4096,
@@ -113,8 +114,9 @@ class CudaGraphRunner:
     # Storage for captured graphs: {batch_size: CapturedGraph}
     self.graphs: dict[int, CapturedGraph] = {}
 
-    # Generate list of batch sizes to capture (powers of 2)
-    self.capture_batch_sizes = self._get_capture_batch_sizes()
+    # Batch sizes to capture: powers of two, plus (above 8 rows, opt-in) a finer
+    # step so a high-concurrency batch does not replay a much larger bucket.
+    self.capture_batch_sizes = graph_bucket_sizes(self.max_batch_size)
 
     logger.info(
       f"CudaGraphRunner initialized: max_bs={max_batch_size}, "
@@ -122,34 +124,16 @@ class CudaGraphRunner:
       f"max_blocks_per_seq={self.max_blocks_per_seq}"
     )
 
-  def _get_capture_batch_sizes(self) -> list[int]:
-    """Get list of power-of-2 batch sizes to capture."""
-    sizes = []
-    bs = 1
-    while bs <= self.max_batch_size:
-      sizes.append(bs)
-      bs *= 2
-    # Ensure max_batch_size is included if it's not a power of 2
-    if sizes[-1] < self.max_batch_size:
-      sizes.append(self.max_batch_size)
-    return sizes
-
   def _get_padded_batch_size(self, batch_size: int) -> int:
     """
-    Get the nearest captured batch size (>= actual batch size).
+    Get the smallest *captured* batch size >= the actual batch size.
 
-    For non-power-of-2 batch sizes, returns the next power of 2.
+    The bucket list is the authority (``graph_bucket_sizes``): with the default
+    set that is the next power of two, with a finer step it is the next bucket.
+    An over-sized batch returns the max bucket, and ``replay`` then reports the
+    missing graph instead of silently shrinking the batch.
     """
-    if batch_size <= 0:
-      return 1
-    if batch_size > self.max_batch_size:
-      return self.max_batch_size
-
-    # Find smallest power of 2 >= batch_size
-    padded = 1
-    while padded < batch_size:
-      padded *= 2
-    return min(padded, self.max_batch_size)
+    return padded_bucket(self.capture_batch_sizes, batch_size)
 
   def _create_static_buffers(self, batch_size: int) -> CapturedGraph:
     """Create static placeholder buffers for a given batch size."""
@@ -227,6 +211,7 @@ class CudaGraphRunner:
         positions=captured.positions,
         req_pool_indices=captured.req_pool_indices,
         out_cache_loc=captured.out_cache_loc,
+        cache_locs_are_physical=True,
         seq_lens=captured.seq_lens_int64,
         all_seqs=None,  # Not needed for forward pass
         attn_backend=self.attn_backend,
@@ -250,6 +235,7 @@ class CudaGraphRunner:
       positions=captured.positions,
       req_pool_indices=captured.req_pool_indices,
       out_cache_loc=captured.out_cache_loc,
+      cache_locs_are_physical=True,
       seq_lens=captured.seq_lens_int64,
       all_seqs=None,
       attn_backend=self.attn_backend,
@@ -355,8 +341,15 @@ class CudaGraphRunner:
     )
     captured.cache_seqlens[:actual_bs].copy_(seq_lens_int32)
     captured.seq_lens_int64[:actual_bs].copy_(forward_batch.seq_lens)
-    captured.out_cache_loc[:actual_bs].copy_(forward_batch.out_cache_loc)
-    captured.req_pool_indices[:actual_bs].copy_(forward_batch.req_pool_indices)
+    actual_locs = forward_batch.out_cache_loc
+    if not forward_batch.cache_locs_are_physical:
+      actual_locs = self.kv_cache_mgr.storage.translate_locs(actual_locs)
+    captured.out_cache_loc[:actual_bs].copy_(actual_locs)
+    # `req_pool_indices` is a Python-engine bookkeeping field: the Rust-driven
+    # plane hands over page ids instead and has no request pool, and nothing in
+    # the captured graph reads this buffer. Copy it only when the batch has it.
+    if forward_batch.req_pool_indices is not None:
+      captured.req_pool_indices[:actual_bs].copy_(forward_batch.req_pool_indices)
 
     # Copy block table (may have fewer columns than max)
     num_blocks = actual_blocks.shape[1]
@@ -378,10 +371,12 @@ class CudaGraphRunner:
     # Update metadata for attention backend with actual max_seq_len_k
     # Use the precomputed max_seq_len_k to avoid GPU sync
     self.attn_backend.forward_metadata = captured.attn_metadata
-    self.attn_backend.update_cuda_graph_metadata(
-      cache_seqlens=captured.cache_seqlens,
-      max_seq_len_k=max_seq_len_k,
-    )
+    update_native = getattr(self.attn_backend, "update_native_cuda_graph_metadata", None)
+    if update_native is None or not update_native(forward_batch, padded_bs):
+      self.attn_backend.update_cuda_graph_metadata(
+        cache_seqlens=captured.cache_seqlens,
+        max_seq_len_k=max_seq_len_k,
+      )
 
     # Replay the captured graph
     captured.graph.replay()

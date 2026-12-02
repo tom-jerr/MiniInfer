@@ -12,6 +12,7 @@ node_modules/
 *.egg*
 output
 *.txt
+!CMakeLists.txt
 output/
 *.ncu-rep
 *.nsys-rep
@@ -19,3 +20,10 @@ output/
 *.json
 core
 *.tmp
+rust
+.research/
+miniinfer-engine/target/
+results
+benchmark/data
+.omp
+.venv

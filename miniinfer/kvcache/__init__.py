@@ -3,10 +3,10 @@ KV Cache 模块
 
 包含:
 - KVCacheManager: KV Cache 管理器
-- MemoryBudgetManager: 显存预算管理器
-- PrefillAdder: Prefill 预算控制器（支持 chunked prefill）
-- TokenBudgetAdder: Token 预算加法器（旧版兼容）
-- MHAKVCacheStorage, PagedTokenAllocator, RequestPool: 底层存储组件
+- MHAKVCacheStorage, PagedTokenAllocator, RequestPool, TokenAllocator: 底层存储组件
+- RadixCache: 前缀 Radix 树缓存
+- HybridStateSpec, StatePool: 混合模型（线性注意力 + 全注意力）状态池
+- IKVCacheStorage, ITokenAllocator, IRequestPool, IPrefixCache: 存储接口
 """
 
 from .kv_cache_manager import KVCacheManager
@@ -23,8 +23,7 @@ from .memory_pool import (
   TokenAllocator,
 )
 from .radix_cache import RadixCache
-from .unified_pool import CacheComponentSpec, UnifiedKVCachePool, qwen35_cache_components
-from .unified_radix import ComponentRule, ResourceRef, UnifiedRadixIndex
+from .state_pool import HybridStateSpec, StatePool
 
 __all__ = [
   # Manager
@@ -40,10 +39,7 @@ __all__ = [
   "IRequestPool",
   "IPrefixCache",
   "RadixCache",
-  "CacheComponentSpec",
-  "UnifiedKVCachePool",
-  "qwen35_cache_components",
-  "ComponentRule",
-  "ResourceRef",
-  "UnifiedRadixIndex",
+  # Hybrid models (linear attention + full attention)
+  "HybridStateSpec",
+  "StatePool",
 ]

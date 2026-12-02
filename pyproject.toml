@@ -18,6 +18,9 @@ dependencies = [
     "numpy>=2.2.4",
     "accelerate>=1.11.0",
     #"flash-attn>=2.8.3",
+    # 可选：Qwen3.5 hybrid decode 的融合算子（DeltaNet recurrent + gated RMSNorm）。
+    # 未安装 / MINIINFER_HYBRID_FLA=0 时自动回退到 torch 参考路径。
+    #"flash-linear-attention>=0.5.0",
     "ruff>=0.11.6",
     "pre-commit>=4.0.0",
     "pandas",
@@ -28,6 +31,7 @@ dependencies = [
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
 pythonpath = "."
+testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 where = ["."]

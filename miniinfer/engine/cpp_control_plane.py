@@ -1,0 +1,501 @@
+"""C++20 control-plane bridge (`csrc/scheduler` -> `miniinfer_scheduler`).
+
+Loads the pybind11 C++20 scheduler extension (built against PyTorch's bundled
+pybind11 headers with zero libtorch linkage), packs per-step metadata into a
+single pinned H2D transfer (`upload_packed`), drives `ModelRunner` under an
+optional `sync_debug_mode` gate, and returns sampled tokens to `LLMEngine`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from miniinfer.scheduler.scheduler_batch import ForwardBatch, ForwardMode, Req
+from miniinfer.utils import get_logger
+
+logger = get_logger(__name__)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_MODULE_NAME = "miniinfer_scheduler"
+
+
+def _candidate_so_paths() -> list[Path]:
+  paths: list[Path] = []
+  override = os.environ.get("MINIINFER_SCHEDULER_SO")
+  if override:
+    paths.append(Path(override))
+  build_dir = _REPO_ROOT / "build" / "cpp_scheduler"
+  if build_dir.is_dir():
+    paths.extend(sorted(build_dir.glob(f"{_MODULE_NAME}*.so")))
+  paths.extend(sorted(_REPO_ROOT.glob(f"{_MODULE_NAME}*.so")))
+  return paths
+
+
+def load_native():
+  """Import the compiled C++20 `miniinfer_scheduler` pybind11 module."""
+  if _MODULE_NAME in sys.modules:
+    return sys.modules[_MODULE_NAME]
+  for path in _candidate_so_paths():
+    if not path.is_file():
+      continue
+    spec = importlib.util.spec_from_file_location(_MODULE_NAME, path)
+    if spec is None or spec.loader is None:
+      continue
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[_MODULE_NAME] = mod
+    spec.loader.exec_module(mod)
+    return mod
+  try:
+    import miniinfer_scheduler  # type: ignore[import-not-found]
+    return miniinfer_scheduler
+  except ImportError as exc:
+    raise ImportError(
+      "C++20 control plane `miniinfer_scheduler` is not built.\n"
+      "Build it with:\n"
+      "  cmake -S csrc/scheduler -B build/cpp_scheduler -G Ninja "
+      "-DPython3_EXECUTABLE=$(which python) && cmake --build build/cpp_scheduler"
+    ) from exc
+
+
+# Single-DMA packed H2D uploader (TokenSpeed `upload_packed` pattern, pure Python,
+# zero libtorch C++ extension needed).
+_ALIGN = 256
+
+
+def upload_packed(arrays: Sequence[np.ndarray], device: torch.device | str) -> list[torch.Tensor]:
+  """Pack multiple 1D contiguous NumPy arrays into one pinned uint8 buffer and
+  transfer them to `device` in a single non-blocking H2D copy."""
+  dev_obj = torch.device(device)
+  if not arrays:
+    return []
+  offsets: list[int] = []
+  total = 0
+  for arr in arrays:
+    arr_c = np.ascontiguousarray(arr)
+    offsets.append(total)
+    nbytes = arr_c.nbytes
+    total += ((nbytes + _ALIGN - 1) // _ALIGN) * _ALIGN if nbytes > 0 else 0
+  if total == 0:
+    return [torch.empty(a.shape, dtype=torch.from_numpy(a).dtype, device=dev_obj) for a in arrays]
+  host = torch.empty(total, dtype=torch.uint8, pin_memory=(dev_obj.type == "cuda"))
+  host_np = host.numpy()
+  for arr, off in zip(arrays, offsets):
+    arr_c = np.ascontiguousarray(arr)
+    if arr_c.nbytes > 0:
+      host_np[off : off + arr_c.nbytes] = arr_c.view(np.uint8).reshape(-1)
+  dev = host.to(dev_obj, non_blocking=True)
+  out: list[torch.Tensor] = []
+  for arr, off in zip(arrays, offsets):
+    tdtype = torch.from_numpy(arr[:0]).dtype
+    if arr.size == 0:
+      out.append(torch.empty(arr.shape, dtype=tdtype, device=dev_obj))
+    else:
+      nbytes = arr.nbytes
+      out.append(dev[off : off + nbytes].view(tdtype).view(arr.shape))
+  return out
+
+
+@contextlib.contextmanager
+def _data_plane_sync_guard():
+  """Optional TokenSpeed/DeepInfer data-plane guard: forbids implicit CUDA syncs."""
+  mode = os.environ.get("MINIINFER_DATA_PLANE_SYNC_DEBUG", "").strip().lower()
+  if mode not in ("warn", "error") or not torch.cuda.is_available():
+    yield
+    return
+  prev = torch.cuda.get_sync_debug_mode()
+  torch.cuda.set_sync_debug_mode(mode)
+  try:
+    yield
+  finally:
+    torch.cuda.set_sync_debug_mode(prev)
+
+
+@dataclass
+class StepResult:
+  """Result of one C++ control-plane step."""
+
+  tokens: dict[int, int] = field(default_factory=dict)
+  finished: set[int] = field(default_factory=set)
+  prefill_prefix_lens: dict[int, int] = field(default_factory=dict)
+  prefill_extend_lens: dict[int, int] = field(default_factory=dict)
+  prefill_cold_ids: set[int] = field(default_factory=set)
+  num_prefill_tokens: int = 0
+  num_decode_tokens: int = 0
+  retracted_ids: list[int] = field(default_factory=list)
+
+
+class CppControlPlane:
+  """Drives `ModelRunner` from the C++20 `miniinfer_scheduler.Scheduler`."""
+
+  def __init__(
+    self,
+    model_runner: Any,
+    *,
+    max_running: int,
+    token_budget: int,
+    num_pages: int,
+    page_size: int,
+    enable_prefix_cache: bool = True,
+    enable_mixed: bool = False,
+    pd_pacing_min_decodes: int = 0,
+    pd_pacing_chunk_cap: int = 256,
+    vocab_mask_fn: Callable[[ForwardBatch], torch.Tensor | None] | None = None,
+  ):
+    self.native = load_native()
+    self.model_runner = model_runner
+    self.device = model_runner.device
+    self.page_size = int(page_size)
+    self.enable_prefix_cache = bool(enable_prefix_cache)
+    self.vocab_mask_fn = vocab_mask_fn
+    self.hybrid = bool(getattr(model_runner.model, "manages_own_state", False))
+
+    # Reserve page 0 as sentinel; usable pages are 1..num_pages-1.
+    usable_pages = max(1, int(num_pages) - 1)
+    cfg = self.native.SchedulerConfig()
+    cfg.prefix_granularity = self.page_size
+    cfg.max_scheduled_tokens = max(self.page_size, int(token_budget))
+    cfg.max_batch_size = max(1, int(max_running))
+    cfg.num_lcm_blocks = usable_pages
+    cfg.decode_input_tokens = 1
+    cfg.retraction_safe_steps = max(self.page_size, 64)
+    cfg.pd_pacing_min_decodes = int(pd_pacing_min_decodes)
+    cfg.pd_pacing_chunk_cap = int(pd_pacing_chunk_cap)
+    # Current FlashInfer/ModelRunner forward handles homogeneous EXTEND or DECODE batches.
+    cfg.enable_mixed_prefill_decode = bool(enable_mixed)
+
+    g_full = self.native.CacheGroupConfig()
+    g_full.kind = self.native.AttnKind.Full
+    g_full.block_granularity = self.page_size
+    g_full.slots_per_parent = 1
+    cfg.cache_groups = [g_full]
+
+    self.scheduler = self.native.Scheduler(cfg)
+    self._reqs: dict[str, Req] = {}
+    self._client_of: dict[str, int] = {}
+    self._key_of: dict[int, str] = {}
+    self._admitted: set[str] = set()
+    self._eos_token_id: int = int(getattr(model_runner.config, "eos", -1))
+
+  def submit(
+    self,
+    req: Req,
+    *,
+    namespace_id: int = 0,
+    sched_rank: int | None = None,
+  ) -> str:
+    key = str(req.req_id)
+    spec = self.native.RequestSpec()
+    spec.request_id = key
+    spec.tokens = [int(t) for t in req.origin_input_ids]
+    spec.max_new_tokens = int(req.max_tokens)
+    # When prefix cache is disabled, give each request a unique namespace so it never hits.
+    spec.namespace_id = int(namespace_id) if self.enable_prefix_cache else (req.req_id + 1)
+    if sched_rank is not None:
+      spec.sched_rank = int(sched_rank)
+    self.scheduler.submit(spec)
+    self._reqs[key] = req
+    self._client_of[key] = req.req_id
+    self._key_of[req.req_id] = key
+    return key
+
+  def set_namespace_meta(
+    self,
+    namespace_id: int,
+    *,
+    tier: int = 1,
+    lossy_depth: int = 0,
+    keep_value: float = 0.0,
+    retain_until_ns: int = 0,
+  ) -> None:
+    meta = self.native.NamespaceMeta()
+    meta.tier = int(tier)
+    meta.lossy_depth = int(lossy_depth)
+    meta.keep_value = float(keep_value)
+    meta.retain_until_ns = int(retain_until_ns)
+    self.scheduler.set_namespace_meta(int(namespace_id), meta)
+
+  def cancel(self, client_id: int) -> None:
+    key = self._key_of.get(client_id)
+    if key is None:
+      return
+    ev = self.native.AbortEvent()
+    ev.request_id = key
+    self.scheduler.advance([ev])
+    self._admitted.discard(key)
+
+  def idle(self) -> bool:
+    t = self.scheduler.telemetry()
+    return (t.waiting_requests + t.active_requests + t.retracted_requests) == 0
+
+  def telemetry(self):
+    return self.scheduler.telemetry()
+
+  def _run_prefills(self, prefills, result: StepResult) -> list:
+    ps = self.page_size
+    in_ids: list[int] = []
+    pos_list: list[int] = []
+    out_locs: list[int] = []
+    kv_indices: list[int] = []
+    kv_indptr = [0]
+    kv_last_page: list[int] = []
+    qo_indptr = [0]
+    seq_lens: list[int] = []
+    ext_lens: list[int] = []
+    prefix_lens: list[int] = []
+    last_tok_idx: list[int] = []
+    seqs: list[Req] = []
+    req_pool_ids: list[int] = []
+
+    cursor = 0
+    for pf in prefills:
+      req = self._reqs[pf.request_id]
+      client = self._client_of[pf.request_id]
+      seqs.append(req)
+      req_pool_ids.append(int(pf.req_pool_index))
+
+      bt = pf.block_tables[0]
+      start = int(pf.already_scheduled_len)
+      ext = int(pf.extend_len)
+      seq_len = start + ext
+      num_pages = (seq_len + ps - 1) // ps
+
+      in_ids.extend(pf.input_ids)
+      pos_list.extend(range(start, seq_len))
+      for pos in range(start, seq_len):
+        page_id = int(bt[pos // ps])
+        out_locs.append(page_id * ps + (pos % ps))
+
+      kv_indices.extend(int(bt[i]) for i in range(num_pages))
+      kv_indptr.append(len(kv_indices))
+      kv_last_page.append((seq_len - 1) % ps + 1)
+      qo_indptr.append(cursor + ext)
+      seq_lens.append(seq_len)
+      ext_lens.append(ext)
+      prefix_lens.append(start)
+      last_tok_idx.append(cursor + ext - 1)
+      cursor += ext
+
+      if pf.request_id not in self._admitted:
+        result.prefill_prefix_lens[client] = start
+        result.prefill_cold_ids.add(client)
+        self._admitted.add(pf.request_id)
+      result.prefill_extend_lens[client] = ext
+      result.num_prefill_tokens += ext
+
+    (
+      t_input_ids,
+      t_positions,
+      t_out_loc,
+      t_kv_indices,
+      t_seq_lens,
+      t_last_idx,
+      t_req_pool,
+    ) = upload_packed(
+      [
+        np.asarray(in_ids, dtype=np.int64),
+        np.asarray(pos_list, dtype=np.int64),
+        np.asarray(out_locs, dtype=np.int64),
+        np.asarray(kv_indices, dtype=np.int32),
+        np.asarray(seq_lens, dtype=np.int32),
+        np.asarray(last_tok_idx, dtype=np.int64),
+        np.asarray(req_pool_ids, dtype=np.int32),
+      ],
+      self.device,
+    )
+
+    all_greedy = all(float(r.temperature) <= 0.0 for r in seqs)
+    fb = ForwardBatch(
+      forward_mode=ForwardMode.EXTEND,
+      batch_size=len(prefills),
+      input_ids=t_input_ids,
+      positions=t_positions,
+      req_pool_indices=t_req_pool,
+      out_cache_loc=t_out_loc,
+      attn_backend=self.model_runner.attn_backend,
+      all_seqs=seqs,
+      sampling_all_greedy=all_greedy,
+      sampling_all_non_greedy=not all_greedy,
+      last_token_indices=t_last_idx,
+      seq_lens=t_seq_lens,
+      seq_lens_int32=t_seq_lens,
+      seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+      max_seq_len=max(seq_lens),
+      extend_prefix_lens_cpu=prefix_lens,
+      extend_seq_lens_cpu=ext_lens,
+    )
+    fb.native_kv_indptr_cpu = torch.tensor(kv_indptr, dtype=torch.int32)
+    fb.native_kv_indices = t_kv_indices
+    fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
+    fb.native_qo_indptr_cpu = torch.tensor(qo_indptr, dtype=torch.int32)
+
+    with _data_plane_sync_guard():
+      out = self.model_runner.forward(fb)
+      mask = self.vocab_mask_fn(fb) if self.vocab_mask_fn is not None else None
+      sampled = self.model_runner.sample(out.logits, fb, vocab_mask=mask)
+
+    sampled_cpu = sampled.tolist()
+    events = []
+    for pf, tok in zip(prefills, sampled_cpu):
+      req = self._reqs[pf.request_id]
+      client = self._client_of[pf.request_id]
+      is_complete = (int(pf.already_scheduled_len) + int(pf.extend_len)) >= req.total_input_len
+      ev = self.native.ForwardResultEvent()
+      ev.request_id = pf.request_id
+      if is_complete:
+        if req.max_tokens > 0:
+          tok_i = int(tok)
+          req.append_output_token(tok_i)
+          hit_eos = (not req.ignore_eos) and (tok_i == self._eos_token_id)
+          done = hit_eos or (len(req.output_ids) >= req.max_tokens)
+          ev.sampled_tokens = [tok_i]
+          ev.finished = done
+          result.tokens[client] = tok_i
+          if done:
+            result.finished.add(client)
+        else:
+          ev.sampled_tokens = []
+          ev.finished = True
+          result.finished.add(client)
+      else:
+        ev.sampled_tokens = []
+        ev.finished = False
+      events.append(ev)
+    return events
+
+  def _run_decodes(self, decodes, result: StepResult) -> list:
+    ps = self.page_size
+    in_ids: list[int] = []
+    pos_list: list[int] = []
+    out_locs: list[int] = []
+    kv_indices: list[int] = []
+    kv_indptr = [0]
+    kv_last_page: list[int] = []
+    seq_lens: list[int] = []
+    seqs: list[Req] = []
+    req_pool_ids: list[int] = []
+
+    for dc in decodes:
+      req = self._reqs[dc.request_id]
+      seqs.append(req)
+      req_pool_ids.append(int(dc.req_pool_index))
+
+      bt = dc.block_tables[0]
+      # `dc.seq_len` is total tokens including `last_token_id` at position `seq_len - 1`.
+      seq_len = int(dc.seq_len)
+      pos = seq_len - 1
+      num_pages = (seq_len + ps - 1) // ps
+
+      in_ids.append(int(dc.last_token_id))
+      pos_list.append(pos)
+      out_locs.append(int(bt[pos // ps]) * ps + (pos % ps))
+      kv_indices.extend(int(bt[i]) for i in range(num_pages))
+      kv_indptr.append(len(kv_indices))
+      kv_last_page.append((seq_len - 1) % ps + 1)
+      seq_lens.append(seq_len)
+      result.num_decode_tokens += 1
+
+    (
+      t_input_ids,
+      t_positions,
+      t_out_loc,
+      t_kv_indices,
+      t_seq_lens,
+      t_req_pool,
+    ) = upload_packed(
+      [
+        np.asarray(in_ids, dtype=np.int64),
+        np.asarray(pos_list, dtype=np.int64),
+        np.asarray(out_locs, dtype=np.int64),
+        np.asarray(kv_indices, dtype=np.int32),
+        np.asarray(seq_lens, dtype=np.int32),
+        np.asarray(req_pool_ids, dtype=np.int32),
+      ],
+      self.device,
+    )
+
+    all_greedy = all(float(r.temperature) <= 0.0 for r in seqs)
+    fb = ForwardBatch(
+      forward_mode=ForwardMode.DECODE,
+      batch_size=len(decodes),
+      input_ids=t_input_ids,
+      positions=t_positions,
+      req_pool_indices=t_req_pool,
+      out_cache_loc=t_out_loc,
+      attn_backend=self.model_runner.attn_backend,
+      all_seqs=seqs,
+      sampling_all_greedy=all_greedy,
+      sampling_all_non_greedy=not all_greedy,
+      seq_lens=t_seq_lens,
+      seq_lens_int32=t_seq_lens,
+      seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+      max_seq_len=max(seq_lens),
+    )
+    fb.native_kv_indptr_cpu = torch.tensor(kv_indptr, dtype=torch.int32)
+    fb.native_kv_indices = t_kv_indices
+    fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
+
+    with _data_plane_sync_guard():
+      out = self.model_runner.forward(fb)
+      mask = self.vocab_mask_fn(fb) if self.vocab_mask_fn is not None else None
+      sampled = self.model_runner.sample(out.logits, fb, vocab_mask=mask)
+
+    sampled_cpu = sampled.tolist()
+    events = []
+    for dc, tok in zip(decodes, sampled_cpu):
+      req = self._reqs[dc.request_id]
+      client = self._client_of[dc.request_id]
+      tok_i = int(tok)
+      req.append_output_token(tok_i)
+      hit_eos = (not req.ignore_eos) and (tok_i == self._eos_token_id)
+      done = hit_eos or (len(req.output_ids) >= req.max_tokens)
+
+      ev = self.native.ForwardResultEvent()
+      ev.request_id = dc.request_id
+      ev.sampled_tokens = [tok_i]
+      ev.finished = done
+      events.append(ev)
+
+      result.tokens[client] = tok_i
+      if done:
+        result.finished.add(client)
+    return events
+
+  def advance(self, overlap: bool = False) -> StepResult | None:
+    """Run one C++ schedule -> GPU execute -> centralized Advance() round."""
+    _ = overlap  # Single-FIFO synchronous path; overlap ForwardThread lands in Phase 2b.
+    plan = self.scheduler.next_execution_plan(time.monotonic_ns())
+    if plan.empty() and not plan.retracted_ids:
+      return None
+
+    result = StepResult(
+      retracted_ids=[self._client_of[rid] for rid in plan.retracted_ids if rid in self._client_of]
+    )
+    for rid in plan.retracted_ids:
+      self._admitted.discard(rid)
+
+    events = []
+    if plan.prefills:
+      events.extend(self._run_prefills(plan.prefills, result))
+    if plan.decodes:
+      events.extend(self._run_decodes(plan.decodes, result))
+
+    if events:
+      self.scheduler.advance(events)
+    return result
+
+  def close(self) -> None:
+    self._reqs.clear()
+    self._client_of.clear()
+    self._key_of.clear()
+    self._admitted.clear()
