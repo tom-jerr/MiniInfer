@@ -1,7 +1,7 @@
-from dataclasses import dataclass
 import math
-from numbers import Integral, Real
 import struct
+from dataclasses import dataclass
+from numbers import Integral, Real
 
 
 def _uint(value, bits, name):
@@ -14,7 +14,7 @@ def _float32(value, name):
   if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
     raise ValueError(f"{name} must be a finite number representable as float32")
   try:
-    converted = struct.unpack('f', struct.pack('f', float(value)))[0]
+    converted = struct.unpack("f", struct.pack("f", float(value)))[0]
   except OverflowError:
     raise ValueError(f"{name} must be representable as float32") from None
   if not math.isfinite(converted) or (value != 0 and converted == 0):
@@ -39,7 +39,11 @@ class SamplingParams:
     self.max_tokens = _uint(self.max_tokens, 32, "max_tokens")
     if self.top_k is None:
       self.top_k = 0
-    if isinstance(self.top_k, bool) or not isinstance(self.top_k, Integral) or not 0 <= self.top_k < 1 << 63:
+    if (
+      isinstance(self.top_k, bool)
+      or not isinstance(self.top_k, Integral)
+      or not 0 <= self.top_k < 1 << 63
+    ):
       raise ValueError("top_k must be a nonnegative signed 64-bit integer")
     self.top_k = int(self.top_k)
     self.top_p = _float32(self.top_p, "top_p")

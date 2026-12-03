@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-import torch
-from miniinfer.utils import get_logger
 from dataclasses import dataclass
+
+import torch
+
+from miniinfer.utils import get_logger
 
 try:
   import flashinfer
 except ImportError:
   flashinfer = None
 
-from .base_backend import AttentionBackend
+from miniinfer.kvcache.kv_cache_manager import KVCacheManager
 from miniinfer.layers.attention import AttentionImpl
 from miniinfer.scheduler.scheduler_batch import ForwardBatch
 
-from miniinfer.kvcache.kv_cache_manager import KVCacheManager
+from .base_backend import AttentionBackend
 
 logger = get_logger(__name__)
 
@@ -294,20 +296,30 @@ class FlashInferBackend(AttentionBackend):
       self._decode_plan_key = (self._metadata_epoch, id(wrapper), heads)
 
   def update_native_cuda_graph_metadata(self, forward_batch, padded_bs) -> bool:
-    """Reuse packet CSR when the graph has no padded rows; otherwise fallback."""
-    if forward_batch.batch_size != padded_bs or getattr(forward_batch, "native_kv_indptr_cpu", None) is None:
+    """Reuse packet CSR for CUDA graph replay, padding dummy rows on CPU with zero GPU sync."""
+    indptr_cpu = getattr(forward_batch, "native_kv_indptr_cpu", None)
+    if indptr_cpu is None or forward_batch.batch_size > padded_bs:
       return False
     heads = self._cg_heads
     if heads is None:
       return False
+    last_page_cpu = forward_batch.native_kv_last_page_len_cpu
+    if forward_batch.batch_size < padded_bs:
+      pad = padded_bs - forward_batch.batch_size
+      indptr_cpu = torch.cat([indptr_cpu, indptr_cpu[-1:].expand(pad)])
+      last_page_cpu = torch.cat([last_page_cpu, torch.zeros(pad, dtype=last_page_cpu.dtype)])
     wrapper = self._cg_wrappers[padded_bs]
     num_qo, num_kv, hdim, dt = heads
     wrapper.plan(
-      forward_batch.native_kv_indptr_cpu,
+      indptr_cpu,
       forward_batch.native_kv_indices,
-      forward_batch.native_kv_last_page_len_cpu,
-      num_qo_heads=num_qo, num_kv_heads=num_kv, head_dim=hdim,
-      page_size=self.page_size, q_data_type=dt, kv_data_type=self._kv_data_type,
+      last_page_cpu,
+      num_qo_heads=num_qo,
+      num_kv_heads=num_kv,
+      head_dim=hdim,
+      page_size=self.page_size,
+      q_data_type=dt,
+      kv_data_type=self._kv_data_type,
     )
     self._metadata_epoch += 1
     self._prefill_plan_key = None
@@ -399,8 +411,6 @@ class FlashInferBackend(AttentionBackend):
     )
 
     return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-
-
 
   def forward_extend(
     self,

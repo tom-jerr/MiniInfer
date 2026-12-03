@@ -56,9 +56,7 @@ class UnifiedMemoryPool:
     #: KV 张量占用的字节区间（固定，不随容量变化）
     self.kv_span_bytes = int(kv_span_bytes)
     if self.kv_span_bytes > self.total_bytes:
-      raise ValueError(
-        f"KV 视图需要的字节({self.kv_span_bytes}) 超过总预算({self.total_bytes})"
-      )
+      raise ValueError(f"KV 视图需要的字节({self.kv_span_bytes}) 超过总预算({self.total_bytes})")
     #: 状态区起点（相对缓冲区起点）；状态占 [state_start, total_bytes)。
     #: 它同时就是 **KV 的容量边界**：KV 张量声明到 kv_span_bytes（≤ total），但只有
     #: 地址低于 state_start 的页会被分配出去——所以「声明上的重叠」不会真的重叠，
@@ -96,9 +94,7 @@ class UnifiedMemoryPool:
 
   def _region(self, offset: int, nbytes: int) -> torch.Tensor:
     if offset < 0 or offset + nbytes > self.total_bytes:
-      raise ValueError(
-        f"视图越界：offset={offset} nbytes={nbytes} total={self.total_bytes}"
-      )
+      raise ValueError(f"视图越界：offset={offset} nbytes={nbytes} total={self.total_bytes}")
     view = self._buffer[offset : offset + nbytes]
     if view.data_ptr() < self._base:
       raise AssertionError("视图 base 落在缓冲区之外（虚拟 id 当物理偏移用的征兆）")
@@ -116,7 +112,13 @@ class UnifiedMemoryPool:
     return self._region(offset, nbytes).view(dtype).view(shape)
 
   def kv_page_major_views(
-    self, offset: int, rows: int, *, num_layers: int, heads: int, dim: int,
+    self,
+    offset: int,
+    rows: int,
+    *,
+    num_layers: int,
+    heads: int,
+    dim: int,
     dtype: torch.dtype,
   ) -> tuple[list, list]:
     """按**页主序**切每层 K/V 视图：一个 token 的 2L 行连续（层在 token 内交织），

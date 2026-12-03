@@ -1,10 +1,11 @@
-import torch
-from typing import Callable
-import torch.nn as nn
-from miniinfer.utils import get_logger
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Callable, List, Optional
+
 import flashinfer.sampling as sampling
+import torch
+import torch.nn as nn
+
+from miniinfer.utils import get_logger
 
 logger = get_logger(__name__)
 
@@ -73,11 +74,17 @@ class Sampler(nn.Module):
     logits = self._preprocess_logits(logits, sampling_batch_info)
     if sampling_batch_info.keys is not None:
       from .request_sampling import sample_requests
-      return sample_requests(logits, sampling_batch_info.temperature,
-        sampling_batch_info.top_ps, sampling_batch_info.top_ks,
-        sampling_batch_info.keys, filtered=sampling_batch_info.enable_top_k_top_p,
+
+      return sample_requests(
+        logits,
+        sampling_batch_info.temperature,
+        sampling_batch_info.top_ps,
+        sampling_batch_info.top_ks,
+        sampling_batch_info.keys,
+        filtered=sampling_batch_info.enable_top_k_top_p,
         max_top_k=sampling_batch_info.max_top_k,
-        all_non_greedy=sampling_batch_info.all_non_greedy)
+        all_non_greedy=sampling_batch_info.all_non_greedy,
+      )
     return self._sample_impl(
       logits,
       sampling_batch_info.temperature,
@@ -117,13 +124,12 @@ class Sampler(nn.Module):
     # 1. 全 greedy：直接 argmax。
     if all_greedy:
       from .greedy_sampling import checked_argmax
+
       return checked_argmax(logits)
 
     # 2. 全非 greedy（temp>0）：flashinfer 融合路径。
     if all_non_greedy:
-      probs = sampling.softmax(
-        logits, temperature, enable_pdl=_is_sm90_supported(logits.device)
-      )
+      probs = sampling.softmax(logits, temperature, enable_pdl=_is_sm90_supported(logits.device))
       if enable_top_k_top_p:
         top_k = torch.where(top_k > 0, top_k, torch.full_like(top_k, V))
         return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p).to(torch.int64)

@@ -15,6 +15,7 @@ HF config 关键字段（Qwen3MoeConfig）：
 - ``norm_topk_prob``：是否对 topk 概率归一化（Qwen3-MoE 默认 True）；
 - ``routed_scaling_factor``：路由缩放因子（保留字段，当前 forward 暂未单独使用）。
 """
+
 from .base import PretrainedConfig
 
 

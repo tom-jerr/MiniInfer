@@ -1,6 +1,8 @@
+from unittest.mock import MagicMock
+
 import pytest
 import torch
-from unittest.mock import MagicMock
+
 from miniinfer.layers.attention_backend.flashinfer_backend import FlashInferBackend
 from miniinfer.scheduler.scheduler_batch import ForwardBatch, ForwardMode
 
@@ -77,7 +79,9 @@ def test_flashinfer_init_metadata_decode(mock_kv_cache_mgr, mock_forward_batch):
   mock_forward_batch.forward_mode = ForwardMode.DECODE
 
   # page_size=16. seq_len=10 -> 1 page. seq_len=20 -> 2 pages.
-  mock_kv_cache_mgr.get_page_table.return_value = torch.arange(64, device="cuda").reshape(2, 32).int()
+  mock_kv_cache_mgr.get_page_table.return_value = (
+    torch.arange(64, device="cuda").reshape(2, 32).int()
+  )
 
   backend = FlashInferBackend(mock_kv_cache_mgr)
   backend.init_forward_metadata(mock_forward_batch)

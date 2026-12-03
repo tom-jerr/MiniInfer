@@ -1,18 +1,19 @@
-import torch
-import triton
-import triton.testing
-import sys
 import os
+import sys
+
+import torch
 
 # Increase dynamo cache limit to avoid warnings during benchmark with changing shapes
 import torch._dynamo
+import triton
+import triton.testing
 
 torch._dynamo.config.cache_size_limit = 64
 
 # Add the project root to sys.path to allow imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from kernels.triton.rms_norm import rms_norm_forward, add_rms_norm_forward
+from kernels.triton.rms_norm import add_rms_norm_forward, rms_norm_forward
 from miniinfer.layers.layernorm import RMSNorm as PyTorchRMSNorm
 
 

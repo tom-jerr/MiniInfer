@@ -1,9 +1,10 @@
 """Keep failure diagnostics without retaining frames that own device resources."""
+
 import traceback
 
 
 def release_exception_frames(error: BaseException) -> str:
-  diagnostic = ''.join(traceback.format_exception(error))
+  diagnostic = "".join(traceback.format_exception(error))
   errors, seen = [error], set()
   while errors:
     current = errors.pop()

@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple, Any
+from typing import Any, List, Optional, Tuple
+
 import torch
 
 

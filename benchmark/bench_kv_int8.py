@@ -105,11 +105,15 @@ def bench_store(tokens):
   fp16_bytes = 2 * elements * 2 + 2 * elements * 2
   int8_us, int8_gbps, int8_pct = timed_gbps(
     lambda: ops.store_kv_cache_int8(k_cache, k_scales, v_cache, v_scales, indices, key, value),
-    int8_bytes)
+    int8_bytes,
+  )
   fp16_us, fp16_gbps, fp16_pct = timed_gbps(
-    lambda: store_kv_cache(k16, v16, indices, key, value), fp16_bytes)
-  print(f"| {tokens} | {int8_us:8.2f} | {int8_gbps:7.1f} | {int8_pct:5.0f}% | "
-        f"{fp16_us:8.2f} | {fp16_gbps:7.1f} | {fp16_pct:5.0f}% | {fp16_us / int8_us:5.2f}x |")
+    lambda: store_kv_cache(k16, v16, indices, key, value), fp16_bytes
+  )
+  print(
+    f"| {tokens} | {int8_us:8.2f} | {int8_gbps:7.1f} | {int8_pct:5.0f}% | "
+    f"{fp16_us:8.2f} | {fp16_gbps:7.1f} | {fp16_pct:5.0f}% | {fp16_us / int8_us:5.2f}x |"
+  )
 
 
 def bench_attention(requests, seq_len, flashinfer_wrapper=None):
@@ -128,13 +132,17 @@ def bench_attention(requests, seq_len, flashinfer_wrapper=None):
   rows = requests * seq_len
   payload = rows * kv_heads * head_dim
   int8_bytes = payload * 2 + rows * kv_heads * 8  # int8 K+V plus two fp32 scale planes
-  fp16_bytes = payload * 4                        # fp16 K+V
+  fp16_bytes = payload * 4  # fp16 K+V
 
   int8_us, int8_gbps, int8_pct = timed_gbps(
-    lambda: ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                                  page_size=PAGE_SIZE), int8_bytes)
+    lambda: ops.attention_kv_int8(
+      q, k_cache, v_cache, k_scales, v_scales, table, lens, page_size=PAGE_SIZE
+    ),
+    int8_bytes,
+  )
   fp16_us, fp16_gbps, fp16_pct = timed_gbps(
-    lambda: ops.attention_kv_f16(q, k16, v16, table, lens, page_size=PAGE_SIZE), fp16_bytes)
+    lambda: ops.attention_kv_f16(q, k16, v16, table, lens, page_size=PAGE_SIZE), fp16_bytes
+  )
 
   fi_us, fi_err = None, ""
   if flashinfer_wrapper is not None:
@@ -146,9 +154,11 @@ def bench_attention(requests, seq_len, flashinfer_wrapper=None):
       fi_err = f" ({type(exc).__name__})"
 
   fi_text = f" {fi_us:8.2f} |" if fi_us is not None else f" {'n/a':>8}{fi_err} |"
-  print(f"| {requests:3d} | {seq_len:5d} | {int8_us:8.2f} | {int8_gbps:7.1f} | {int8_pct:6.0f}% | "
-        f"{fp16_us:8.2f} | {fp16_gbps:7.1f} | {fp16_pct:6.0f}% | {fp16_us / int8_us:5.2f}x |"
-        f"{fi_text}")
+  print(
+    f"| {requests:3d} | {seq_len:5d} | {int8_us:8.2f} | {int8_gbps:7.1f} | {int8_pct:6.0f}% | "
+    f"{fp16_us:8.2f} | {fp16_gbps:7.1f} | {fp16_pct:6.0f}% | {fp16_us / int8_us:5.2f}x |"
+    f"{fi_text}"
+  )
 
 
 def make_flashinfer():
@@ -163,25 +173,38 @@ def make_flashinfer():
 def run_flashinfer(wrapper, requests, seq_len, key, value, lens):
   """fp16 flashinfer decode over the same K/V (its own compact paged layout)."""
   pages = -(-seq_len // PAGE_SIZE)
-  compact = torch.zeros(requests * pages, 2, PAGE_SIZE, KV_HEADS, HEAD_DIM, device="cuda",
-                        dtype=torch.float16)
+  compact = torch.zeros(
+    requests * pages, 2, PAGE_SIZE, KV_HEADS, HEAD_DIM, device="cuda", dtype=torch.float16
+  )
   rows = key.reshape(requests, seq_len, KV_HEADS, HEAD_DIM)
   vals = value.reshape(requests, seq_len, KV_HEADS, HEAD_DIM)
   for b in range(requests):
-    block = compact[b * pages:(b + 1) * pages]
+    block = compact[b * pages : (b + 1) * pages]
     valid = seq_len - (pages - 1) * PAGE_SIZE
-    block[: pages - 1, 0] = rows[b, : (pages - 1) * PAGE_SIZE].reshape(-1, PAGE_SIZE, KV_HEADS,
-                                                                      HEAD_DIM)
-    block[: pages - 1, 1] = vals[b, : (pages - 1) * PAGE_SIZE].reshape(-1, PAGE_SIZE, KV_HEADS,
-                                                                      HEAD_DIM)
-    block[pages - 1, 0, :valid] = rows[b, (pages - 1) * PAGE_SIZE:]
-    block[pages - 1, 1, :valid] = vals[b, (pages - 1) * PAGE_SIZE:]
-  indptr = (torch.arange(requests + 1, device="cuda", dtype=torch.int32) * pages)
+    block[: pages - 1, 0] = rows[b, : (pages - 1) * PAGE_SIZE].reshape(
+      -1, PAGE_SIZE, KV_HEADS, HEAD_DIM
+    )
+    block[: pages - 1, 1] = vals[b, : (pages - 1) * PAGE_SIZE].reshape(
+      -1, PAGE_SIZE, KV_HEADS, HEAD_DIM
+    )
+    block[pages - 1, 0, :valid] = rows[b, (pages - 1) * PAGE_SIZE :]
+    block[pages - 1, 1, :valid] = vals[b, (pages - 1) * PAGE_SIZE :]
+  indptr = torch.arange(requests + 1, device="cuda", dtype=torch.int32) * pages
   indices = torch.arange(requests * pages, device="cuda", dtype=torch.int32)
-  last_len = torch.full((requests,), seq_len - (pages - 1) * PAGE_SIZE, device="cuda",
-                        dtype=torch.int32)
-  wrapper.plan(indptr, indices, last_len, Q_HEADS, KV_HEADS, HEAD_DIM, PAGE_SIZE,
-               q_data_type=torch.float16, data_type=torch.float16)
+  last_len = torch.full(
+    (requests,), seq_len - (pages - 1) * PAGE_SIZE, device="cuda", dtype=torch.int32
+  )
+  wrapper.plan(
+    indptr,
+    indices,
+    last_len,
+    Q_HEADS,
+    KV_HEADS,
+    HEAD_DIM,
+    PAGE_SIZE,
+    q_data_type=torch.float16,
+    data_type=torch.float16,
+  )
   return compact
 
 
@@ -190,33 +213,42 @@ def main():
   parser.add_argument("--batch", type=int, nargs="+", default=[1, 16])
   parser.add_argument("--seq-len", type=int, nargs="+", default=[512, 2048, 8192])
   parser.add_argument("--tokens", type=int, nargs="+", default=[2048, 8192, 32768])
-  parser.add_argument("--flashinfer", action="store_true",
-                      help="also time flashinfer's fp16 decode kernel when available")
+  parser.add_argument(
+    "--flashinfer",
+    action="store_true",
+    help="also time flashinfer's fp16 decode kernel when available",
+  )
   args = parser.parse_args()
 
   name = torch.cuda.get_device_name(0)
   copy_gbps = device_bandwidth_gbps()
   print(f"# int8 KV cache microbenchmark — {name}")
-  print(f"\nDevice copy bandwidth right now: {copy_gbps:.0f} GB/s "
-        f"(nominal {NOMINAL_BANDWIDTH_GBPS:.0f} GB/s). Other GPU work may be running.\n")
+  print(
+    f"\nDevice copy bandwidth right now: {copy_gbps:.0f} GB/s "
+    f"(nominal {NOMINAL_BANDWIDTH_GBPS:.0f} GB/s). Other GPU work may be running.\n"
+  )
 
-  print(f"## store_kv_cache_int8 vs store_kv_cache (fp16), kv_heads={KV_HEADS}, "
-        f"head_dim={HEAD_DIM}\n")
+  print(
+    f"## store_kv_cache_int8 vs store_kv_cache (fp16), kv_heads={KV_HEADS}, head_dim={HEAD_DIM}\n"
+  )
   print("| tokens | int8 µs | int8 GB/s | %probe | fp16 µs | fp16 GB/s | %probe | speedup |")
   print("| --- | --- | --- | --- | --- | --- | --- | --- |")
   for tokens in args.tokens:
     bench_store(tokens)
 
   flashinfer_wrapper = make_flashinfer() if args.flashinfer else None
-  print(f"\n## paged decode attention, q_heads={Q_HEADS}, kv_heads={KV_HEADS}, "
-        f"head_dim={HEAD_DIM}, page_size={PAGE_SIZE}\n")
-  header = ("| batch | seq | int8 µs | int8 GB/s | %probe | fp16 µs | fp16 GB/s | %probe |"
-            " speedup |")
+  print(
+    f"\n## paged decode attention, q_heads={Q_HEADS}, kv_heads={KV_HEADS}, "
+    f"head_dim={HEAD_DIM}, page_size={PAGE_SIZE}\n"
+  )
+  header = "| batch | seq | int8 µs | int8 GB/s | %probe | fp16 µs | fp16 GB/s | %probe | speedup |"
   if flashinfer_wrapper is not None:
     header += " flashinfer µs |"
   print(header)
-  print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-        + (" --- |" if flashinfer_wrapper else ""))
+  print(
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    + (" --- |" if flashinfer_wrapper else "")
+  )
   for requests in args.batch:
     for seq_len in args.seq_len:
       bench_attention(requests, seq_len, flashinfer_wrapper)

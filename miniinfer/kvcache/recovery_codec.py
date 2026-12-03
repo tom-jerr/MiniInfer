@@ -48,12 +48,16 @@ def load_recovery_codec(
   if payload.get("artifact_version") != 1:
     raise ValueError(f"unsupported recovery codec version {payload.get('artifact_version')!r}")
   if payload.get("method") != "recovery_trajectory_mixed_4_6":
-    raise ValueError(f"artifact method {payload.get('method')!r} is not mixed 4/6 recovery quantization")
+    raise ValueError(
+      f"artifact method {payload.get('method')!r} is not mixed 4/6 recovery quantization"
+    )
   if expected_model is not None:
     artifact_model = str(Path(payload.get("model", "")).expanduser().resolve())
     expected = str(Path(expected_model).expanduser().resolve())
     if artifact_model != expected:
-      raise ValueError(f"recovery codec model mismatch: artifact={artifact_model!r} runtime={expected!r}")
+      raise ValueError(
+        f"recovery codec model mismatch: artifact={artifact_model!r} runtime={expected!r}"
+      )
   config = payload.get("config") or {}
   group = int(config.get("group", 0))
   transform = str(config.get("transform", ""))

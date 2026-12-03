@@ -17,14 +17,12 @@
 // per CTA, amortized over ``kBlkM`` rows, and the weight traffic is halved
 // relative to an fp16 weight GEMM.
 
-#include "../common.h"
-
 #include <cstdint>
-
 #include <cute/tensor.hpp>
-
 #include <cutlass/bfloat16.h>
 #include <cutlass/half.h>
+
+#include "../common.h"
 
 namespace miniinfer::kernel {
 namespace {
@@ -55,8 +53,7 @@ template <class Element>
 __global__ __launch_bounds__(kThreads) void DequantGemmKernel(const Element* __restrict__ A,
                                                               const int8_t* __restrict__ Bq,
                                                               const Element* __restrict__ w_scale,
-                                                              Element* __restrict__ C, int M, int N,
-                                                              int K) {
+                                                              Element* __restrict__ C, int M, int N, int K) {
   extern __shared__ char smem_raw[];
   auto& smem = *reinterpret_cast<DequantSharedStorage<Element>*>(smem_raw);
 
@@ -123,13 +120,12 @@ __global__ __launch_bounds__(kThreads) void DequantGemmKernel(const Element* __r
   using MmaAtomBf16 = SM80_16x8x16_F32BF16BF16F32_TN;
   // Select on bf16 being *absent* rather than fp16 being present: ``half`` and
   // ``cutlass::half_t`` are distinct types, in and out of CUTLASS.
-  using Atom =
-      std::conditional_t<std::is_same_v<Element, cutlass::bfloat16_t>, MmaAtomBf16, MmaAtomF16>;
+  using Atom = std::conditional_t<std::is_same_v<Element, cutlass::bfloat16_t>, MmaAtomBf16, MmaAtomF16>;
   using TiledMma = TiledMMA<MMA_Atom<Atom>, Layout<Shape<_2, _2, _1>>, Tile<_32, _32, _16>>;
   TiledMma mma{};
   ThrMMA thr_mma = mma.get_thread_slice(threadIdx.x);
-  Tensor gC = local_tile(make_tensor(make_gmem_ptr(C), make_shape(M, N), make_stride(N, Int<1>{})),
-                         cta_tiler, cta_coord, Step<_1, _1, X>{});
+  Tensor gC = local_tile(make_tensor(make_gmem_ptr(C), make_shape(M, N), make_stride(N, Int<1>{})), cta_tiler,
+                         cta_coord, Step<_1, _1, X>{});
   Tensor tCgC = thr_mma.partition_C(gC);
   Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
   Tensor tCrB = thr_mma.partition_fragment_B(sBh(_, _, 0));
@@ -252,39 +248,33 @@ __global__ __launch_bounds__(kThreads) void DequantGemmKernel(const Element* __r
 }
 
 template <class Element>
-void LaunchDequant(const void* x, const void* w, const void* scales, void* out, int64_t m, int64_t n,
-                   int64_t k, cudaStream_t stream) {
+void LaunchDequant(const void* x, const void* w, const void* scales, void* out, int64_t m, int64_t n, int64_t k,
+                   cudaStream_t stream) {
   auto kernel = DequantGemmKernel<Element>;
   const int smem_size = sizeof(DequantSharedStorage<Element>);
   cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
-  const dim3 grid(static_cast<unsigned>((m + kBlkM - 1) / kBlkM),
-                  static_cast<unsigned>((n + kBlkN - 1) / kBlkN));
-  kernel<<<grid, kThreads, smem_size, stream>>>(
-      static_cast<const Element*>(x), static_cast<const int8_t*>(w),
-      static_cast<const Element*>(scales), static_cast<Element*>(out), static_cast<int>(m),
-      static_cast<int>(n), static_cast<int>(k));
+  const dim3 grid(static_cast<unsigned>((m + kBlkM - 1) / kBlkM), static_cast<unsigned>((n + kBlkN - 1) / kBlkN));
+  kernel<<<grid, kThreads, smem_size, stream>>>(static_cast<const Element*>(x), static_cast<const int8_t*>(w),
+                                                static_cast<const Element*>(scales), static_cast<Element*>(out),
+                                                static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
 }
 
-void GemmDequant(ffi::TensorView x, ffi::TensorView w, ffi::TensorView scales,
-                 ffi::TensorView out) {
-  const std::pair<ffi::TensorView, const char*> tensors[] = {
-      {x, "x"}, {w, "w"}, {scales, "scales"}, {out, "out"}};
+void GemmDequant(ffi::TensorView x, ffi::TensorView w, ffi::TensorView scales, ffi::TensorView out) {
+  const std::pair<ffi::TensorView, const char*> tensors[] = {{x, "x"}, {w, "w"}, {scales, "scales"}, {out, "out"}};
   for (const auto& [tensor, name] : tensors) {
     CheckCuda(tensor, name);
     CheckContiguous(tensor, name);
   }
   CheckSameDevice(x, w, "x", "w");
   CheckSameDevice(x, out, "x", "out");
-  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError)
-      << "gemm_dequant: x/w/out must be 2-D";
+  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError) << "gemm_dequant: x/w/out must be 2-D";
   TVM_FFI_CHECK(w.dtype().code == kDLInt && w.dtype().bits == 8 && w.dtype().lanes == 1, TypeError)
       << "gemm_dequant: w must be int8";
-  TVM_FFI_CHECK(scales.ndim() == 1 && scales.size(0) == w.size(0) && SameDType(scales, out),
-                ValueError)
+  TVM_FFI_CHECK(scales.ndim() == 1 && scales.size(0) == w.size(0) && SameDType(scales, out), ValueError)
       << "gemm_dequant: scales must be [N] and share the activation dtype";
-  TVM_FFI_CHECK(SameDType(x, out) && x.dtype().bits == 16 &&
-                    (x.dtype().code == kDLFloat || x.dtype().code == kDLBfloat),
-                TypeError)
+  TVM_FFI_CHECK(
+      SameDType(x, out) && x.dtype().bits == 16 && (x.dtype().code == kDLFloat || x.dtype().code == kDLBfloat),
+      TypeError)
       << "gemm_dequant: x/out must be fp16 or bf16";
   const int64_t m = x.size(0);
   const int64_t k = x.size(1);

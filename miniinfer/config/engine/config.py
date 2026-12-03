@@ -1,8 +1,9 @@
 import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from transformers import AutoConfig
+
 import torch
+from transformers import AutoConfig
 
 #: KV cache 的存储精度别名 -> torch dtype。``auto`` 表示跟随模型 dtype。
 KV_CACHE_DTYPES: dict[str, torch.dtype] = {
@@ -30,7 +31,9 @@ def resolve_kv_cache_dtype(name: str | torch.dtype | None, model_dtype: torch.dt
   if key in ("", "auto", "model"):
     return model_dtype
   if key not in KV_CACHE_DTYPES:
-    raise ValueError(f"未知 kv_cache_dtype={name!r}，可选: auto/{'/'.join(sorted(KV_CACHE_DTYPES))}")
+    raise ValueError(
+      f"未知 kv_cache_dtype={name!r}，可选: auto/{'/'.join(sorted(KV_CACHE_DTYPES))}"
+    )
   return KV_CACHE_DTYPES[key]
 
 

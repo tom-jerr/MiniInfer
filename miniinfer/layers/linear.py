@@ -22,7 +22,9 @@ GEMM_INT8_MAX_ROWS = int(os.environ.get("MINIINFER_GEMM_INT8_MAX_ROWS", "64"))
 _CUDA_GEMM_AVAILABLE: bool | None = None
 #: weight pointer -> (qweight, scales, weight): the extra reference keeps the fp16
 #: tensor alive so a later allocation cannot reuse its address.
-_INT8_WEIGHTS: dict[tuple[int, tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_INT8_WEIGHTS: dict[
+  tuple[int, tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
 
 #: The `quant` weight registry: weight pointer -> (qweight int8, per-channel
 #: scales, source weight). Quantization is lazy (on the weight's first use) and
@@ -30,7 +32,9 @@ _INT8_WEIGHTS: dict[tuple[int, tuple[int, ...], torch.dtype], tuple[torch.Tensor
 #: parameter, referenced solely so a freed-and-reallocated address cannot alias a
 #: stale entry. `kind` is not part of the key because it selects the kernel, not
 #: the quantization.
-_QUANT_WEIGHTS: dict[tuple[int, tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_QUANT_WEIGHTS: dict[
+  tuple[int, tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
 
 
 def _cuda_gemm():

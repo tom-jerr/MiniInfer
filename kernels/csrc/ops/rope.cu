@@ -16,11 +16,11 @@
 // CuTe supplies the tensor/layout vocabulary for the row views; the row work is
 // mapped flat (token x head x 16-byte chunk) so every thread in a block has an item.
 
-#include <algorithm>
-#include <cstdint>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cstdint>
 #include <cute/tensor.hpp>
 
 #include "../common.h"
@@ -78,30 +78,25 @@ struct Vec16 {
 template <typename T>
 __device__ __forceinline__ Vec16<T> LoadVec(const T* ptr) {
   Vec16<T> vec;
-  auto src = make_tensor(make_gmem_ptr(ptr),
-                         make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
-  auto dst = cute_ns::make_tensor(
-      cute_ns::make_rmem_ptr(vec.data),
-      make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
+  auto src = make_tensor(make_gmem_ptr(ptr), make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
+  auto dst = cute_ns::make_tensor(cute_ns::make_rmem_ptr(vec.data),
+                                  make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
   cute_ns::copy(cute_ns::AutoVectorizingCopyWithAssumedAlignment<16>{}, src, dst);
   return vec;
 }
 
 template <typename T>
 __device__ __forceinline__ void StoreVec(T* ptr, const Vec16<T>& vec) {
-  auto src = cute_ns::make_tensor(
-      cute_ns::make_rmem_ptr(const_cast<T*>(vec.data)),
-      make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
-  auto dst = make_tensor(make_gmem_ptr(ptr),
-                         make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
+  auto src = cute_ns::make_tensor(cute_ns::make_rmem_ptr(const_cast<T*>(vec.data)),
+                                  make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
+  auto dst = make_tensor(make_gmem_ptr(ptr), make_layout(make_shape(Int<kVecElems<T>>{}), make_stride(Int<1>{})));
   cute_ns::copy(cute_ns::AutoVectorizingCopyWithAssumedAlignment<16>{}, src, dst);
 }
 
 /// Split-half (NeoX) rotation of one 16-byte chunk: both halves are contiguous, so
 /// one thread loads two aligned vectors, rotates, and stores both back.
 template <typename T>
-__device__ __forceinline__ void RotateHalfChunk(T* row, const T* cos_row, const T* sin_row,
-                                                int offset, int half) {
+__device__ __forceinline__ void RotateHalfChunk(T* row, const T* cos_row, const T* sin_row, int offset, int half) {
   Vec16<T> lo = LoadVec(row + offset);
   Vec16<T> hi = LoadVec(row + half + offset);
   Vec16<T> out_lo;
@@ -121,8 +116,7 @@ __device__ __forceinline__ void RotateHalfChunk(T* row, const T* cos_row, const 
 
 /// GPT-J (interleaved) rotation: element pairs (2i, 2i+1) share cos/sin[i].
 template <typename T>
-__device__ __forceinline__ void RotateInterleavedChunk(T* row, const T* cos_row, const T* sin_row,
-                                                       int offset) {
+__device__ __forceinline__ void RotateInterleavedChunk(T* row, const T* cos_row, const T* sin_row, int offset) {
   Vec16<T> x = LoadVec(row + offset);
   Vec16<T> out;
 #pragma unroll
@@ -141,9 +135,8 @@ __device__ __forceinline__ void RotateInterleavedChunk(T* row, const T* cos_row,
 /// Vectorized kernel: `rotary_dim == head_dim`.  Work is flattened to
 /// (token x head x chunk) so a block of 32/64 threads stays full for every head_dim.
 template <typename T, int kHeadDim, bool kInterleaved, typename IndexT>
-__global__ void RopeFullKernel(const T* __restrict__ cache, const IndexT* __restrict__ positions,
-                               T* __restrict__ q, T* __restrict__ k, int tokens, int q_heads,
-                               int kv_heads) {
+__global__ void RopeFullKernel(const T* __restrict__ cache, const IndexT* __restrict__ positions, T* __restrict__ q,
+                               T* __restrict__ k, int tokens, int q_heads, int kv_heads) {
   constexpr int kHalf = kHeadDim / 2;
   constexpr int kVec = kVecElems<T>;
   constexpr int kChunks = (kInterleaved ? kHeadDim : kHalf) / kVec;
@@ -182,9 +175,9 @@ __global__ void RopeFullKernel(const T* __restrict__ cache, const IndexT* __rest
 /// Partial rotary (`rotary_dim < head_dim`): rotate the first `rotary_dim` elements
 /// and leave the tail untouched.  One item per (token, head).
 template <typename T, bool kInterleaved, typename IndexT>
-__global__ void RopePartialKernel(const T* __restrict__ cache, const IndexT* __restrict__ positions,
-                                  T* __restrict__ q, T* __restrict__ k, int tokens, int q_heads,
-                                  int kv_heads, int head_dim, int rotary_dim) {
+__global__ void RopePartialKernel(const T* __restrict__ cache, const IndexT* __restrict__ positions, T* __restrict__ q,
+                                  T* __restrict__ k, int tokens, int q_heads, int kv_heads, int head_dim,
+                                  int rotary_dim) {
   const int heads = max(q_heads, kv_heads);
   const int64_t items = static_cast<int64_t>(tokens) * heads;
   const int half = rotary_dim / 2;
@@ -240,36 +233,36 @@ int64_t GridSize(int64_t items, int threads) {
 }
 
 template <typename T>
-void LaunchFull(const T* cache, const void* positions, bool positions_64, T* q, T* k, int tokens,
-                int q_heads, int kv_heads, int head_dim, bool interleaved, cudaStream_t stream) {
+void LaunchFull(const T* cache, const void* positions, bool positions_64, T* q, T* k, int tokens, int q_heads,
+                int kv_heads, int head_dim, bool interleaved, cudaStream_t stream) {
   const int threads = 64;
   const int64_t heads = std::max(q_heads, kv_heads);
 
-#define MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, IDX_T)                                     \
-  do {                                                                                          \
-    const int chunks = (INTERLEAVED ? HEAD_DIM : HEAD_DIM / 2) / kVecElems<T>;                   \
-    const int64_t items = static_cast<int64_t>(tokens) * heads * chunks;                         \
-    RopeFullKernel<T, HEAD_DIM, INTERLEAVED, IDX_T>                                             \
-        <<<static_cast<unsigned>(GridSize(items, threads)), threads, 0, stream>>>(              \
-            cache, static_cast<const IDX_T*>(positions), q, k, tokens, q_heads, kv_heads);       \
+#define MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, IDX_T)                                \
+  do {                                                                                     \
+    const int chunks = (INTERLEAVED ? HEAD_DIM : HEAD_DIM / 2) / kVecElems<T>;             \
+    const int64_t items = static_cast<int64_t>(tokens) * heads * chunks;                   \
+    RopeFullKernel<T, HEAD_DIM, INTERLEAVED, IDX_T>                                        \
+        <<<static_cast<unsigned>(GridSize(items, threads)), threads, 0, stream>>>(         \
+            cache, static_cast<const IDX_T*>(positions), q, k, tokens, q_heads, kv_heads); \
   } while (0)
 
-#define MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, INTERLEAVED)                                    \
-  do {                                                                                          \
-    if (positions_64) {                                                                         \
-      MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, int64_t);                                    \
-    } else {                                                                                    \
-      MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, int32_t);                                    \
-    }                                                                                           \
+#define MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, INTERLEAVED) \
+  do {                                                       \
+    if (positions_64) {                                      \
+      MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, int64_t); \
+    } else {                                                 \
+      MINIINFER_ROPE_LAUNCH(HEAD_DIM, INTERLEAVED, int32_t); \
+    }                                                        \
   } while (0)
 
-#define MINIINFER_ROPE_DISPATCH_STYLE(HEAD_DIM)                                                 \
-  do {                                                                                          \
-    if (interleaved) {                                                                          \
-      MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, true);                                            \
-    } else {                                                                                    \
-      MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, false);                                           \
-    }                                                                                           \
+#define MINIINFER_ROPE_DISPATCH_STYLE(HEAD_DIM)       \
+  do {                                                \
+    if (interleaved) {                                \
+      MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, true);  \
+    } else {                                          \
+      MINIINFER_ROPE_DISPATCH_INDEX(HEAD_DIM, false); \
+    }                                                 \
   } while (0)
 
   switch (head_dim) {
@@ -291,18 +284,16 @@ void LaunchFull(const T* cache, const void* positions, bool positions_64, T* q, 
 }
 
 template <typename T>
-void LaunchPartial(const T* cache, const void* positions, bool positions_64, T* q, T* k, int tokens,
-                   int q_heads, int kv_heads, int head_dim, int rotary_dim, bool interleaved,
-                   cudaStream_t stream) {
+void LaunchPartial(const T* cache, const void* positions, bool positions_64, T* q, T* k, int tokens, int q_heads,
+                   int kv_heads, int head_dim, int rotary_dim, bool interleaved, cudaStream_t stream) {
   const int threads = 128;
   const int64_t heads = std::max(q_heads, kv_heads);
   const int64_t items = static_cast<int64_t>(tokens) * heads;
   const unsigned grid = static_cast<unsigned>(GridSize(items, threads));
 
-#define MINIINFER_ROPE_PARTIAL(STYLE, IDX_T)                                                    \
-  RopePartialKernel<T, STYLE, IDX_T><<<grid, threads, 0, stream>>>(                             \
-      cache, static_cast<const IDX_T*>(positions), q, k, tokens, q_heads, kv_heads, head_dim,   \
-      rotary_dim)
+#define MINIINFER_ROPE_PARTIAL(STYLE, IDX_T)                                                                          \
+  RopePartialKernel<T, STYLE, IDX_T><<<grid, threads, 0, stream>>>(cache, static_cast<const IDX_T*>(positions), q, k, \
+                                                                   tokens, q_heads, kv_heads, head_dim, rotary_dim)
 
   if (interleaved) {
     if (positions_64) {
@@ -322,8 +313,8 @@ void LaunchPartial(const T* cache, const void* positions, bool positions_64, T* 
 
 }  // namespace
 
-void Rope(ffi::TensorView q, ffi::TensorView k, ffi::TensorView cos_sin_cache,
-          ffi::TensorView positions, int64_t rotary_dim, bool is_neox_style) {
+void Rope(ffi::TensorView q, ffi::TensorView k, ffi::TensorView cos_sin_cache, ffi::TensorView positions,
+          int64_t rotary_dim, bool is_neox_style) {
   CheckCuda(q, "q");
   CheckCuda(k, "k");
   CheckCuda(cos_sin_cache, "cos_sin_cache");
@@ -336,20 +327,16 @@ void Rope(ffi::TensorView q, ffi::TensorView k, ffi::TensorView cos_sin_cache,
   CheckSameDevice(q, cos_sin_cache, "q", "cos_sin_cache");
   CheckSameDevice(q, positions, "q", "positions");
 
-  TVM_FFI_CHECK(q.ndim() == 3 && k.ndim() == 3, ValueError)
-      << "q and k must be [tokens, heads, head_dim]";
-  TVM_FFI_CHECK(cos_sin_cache.ndim() == 2, ValueError)
-      << "cos_sin_cache must be [max_position, head_dim]";
+  TVM_FFI_CHECK(q.ndim() == 3 && k.ndim() == 3, ValueError) << "q and k must be [tokens, heads, head_dim]";
+  TVM_FFI_CHECK(cos_sin_cache.ndim() == 2, ValueError) << "cos_sin_cache must be [max_position, head_dim]";
   TVM_FFI_CHECK(positions.ndim() == 1, ValueError) << "positions must be 1D";
   TVM_FFI_CHECK(SameDType(q, k), TypeError) << "q and k must have the same dtype";
-  TVM_FFI_CHECK(SameDType(q, cos_sin_cache), TypeError)
-      << "q and cos_sin_cache must have the same dtype";
+  TVM_FFI_CHECK(SameDType(q, cos_sin_cache), TypeError) << "q and cos_sin_cache must have the same dtype";
 
   const DLDataType dtype = q.dtype();
   TVM_FFI_CHECK(dtype.lanes == 1 && dtype.bits == 16, TypeError) << "rope supports fp16/bf16 only";
   const DLDataType pos_dtype = positions.dtype();
-  TVM_FFI_CHECK(pos_dtype.code == kDLInt && pos_dtype.lanes == 1 &&
-                    (pos_dtype.bits == 32 || pos_dtype.bits == 64),
+  TVM_FFI_CHECK(pos_dtype.code == kDLInt && pos_dtype.lanes == 1 && (pos_dtype.bits == 32 || pos_dtype.bits == 64),
                 TypeError)
       << "positions must be int32 or int64";
 
@@ -359,10 +346,8 @@ void Rope(ffi::TensorView q, ffi::TensorView k, ffi::TensorView cos_sin_cache,
   const int64_t kv_heads = k.size(1);
   TVM_FFI_CHECK(k.size(0) == tokens, ValueError) << "k and q must have the same token count";
   TVM_FFI_CHECK(k.size(2) == head_dim, ValueError) << "k and q must have the same head_dim";
-  TVM_FFI_CHECK(positions.size(0) == tokens, ValueError)
-      << "positions must have one entry per token";
-  TVM_FFI_CHECK(cos_sin_cache.size(1) == head_dim, ValueError)
-      << "cos_sin_cache must be [max_position, head_dim]";
+  TVM_FFI_CHECK(positions.size(0) == tokens, ValueError) << "positions must have one entry per token";
+  TVM_FFI_CHECK(cos_sin_cache.size(1) == head_dim, ValueError) << "cos_sin_cache must be [max_position, head_dim]";
   TVM_FFI_CHECK(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= head_dim, ValueError)
       << "rotary_dim must be a positive even number <= head_dim";
   if (tokens == 0) {
@@ -378,20 +363,18 @@ void Rope(ffi::TensorView q, ffi::TensorView k, ffi::TensorView cos_sin_cache,
   ffi::CUDADeviceGuard guard(q.device().device_id);
   const cudaStream_t stream = GetCudaStream(q);
 
-#define MINIINFER_ROPE_LAUNCH_T(T)                                                                \
-  do {                                                                                            \
-    if (rotary_dim == head_dim) {                                                                 \
-      LaunchFull<T>(static_cast<const T*>(cache_ptr), pos_ptr, positions_64,                      \
-                    static_cast<T*>(DataPtr(q)), static_cast<T*>(DataPtr(k)),                     \
-                    static_cast<int>(tokens), static_cast<int>(q_heads), static_cast<int>(kv_heads), \
-                    static_cast<int>(head_dim), interleaved, stream);                             \
-    } else {                                                                                      \
-      LaunchPartial<T>(static_cast<const T*>(cache_ptr), pos_ptr, positions_64,                   \
-                       static_cast<T*>(DataPtr(q)), static_cast<T*>(DataPtr(k)),                  \
-                       static_cast<int>(tokens), static_cast<int>(q_heads),                        \
-                       static_cast<int>(kv_heads), static_cast<int>(head_dim),                     \
-                       static_cast<int>(rotary_dim), interleaved, stream);                        \
-    }                                                                                             \
+#define MINIINFER_ROPE_LAUNCH_T(T)                                                                           \
+  do {                                                                                                       \
+    if (rotary_dim == head_dim) {                                                                            \
+      LaunchFull<T>(static_cast<const T*>(cache_ptr), pos_ptr, positions_64, static_cast<T*>(DataPtr(q)),    \
+                    static_cast<T*>(DataPtr(k)), static_cast<int>(tokens), static_cast<int>(q_heads),        \
+                    static_cast<int>(kv_heads), static_cast<int>(head_dim), interleaved, stream);            \
+    } else {                                                                                                 \
+      LaunchPartial<T>(static_cast<const T*>(cache_ptr), pos_ptr, positions_64, static_cast<T*>(DataPtr(q)), \
+                       static_cast<T*>(DataPtr(k)), static_cast<int>(tokens), static_cast<int>(q_heads),     \
+                       static_cast<int>(kv_heads), static_cast<int>(head_dim), static_cast<int>(rotary_dim), \
+                       interleaved, stream);                                                                 \
+    }                                                                                                        \
   } while (0)
 
   if (dtype.code == kDLFloat && dtype.bits == 16) {

@@ -1,12 +1,13 @@
-import torch
-import torch.nn.functional as F
-import triton
-import triton.testing
-import sys
 import os
+import sys
+
+import torch
 
 # Increase dynamo cache limit
 import torch._dynamo
+import torch.nn.functional as F
+import triton
+import triton.testing
 
 torch._dynamo.config.cache_size_limit = 64
 

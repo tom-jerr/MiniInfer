@@ -7,7 +7,6 @@ Qwen3 模型实现（融合 QKV/Gate-Up 投影）
 3. QK-Norm: 在 RoPE 之前对 Q/K 进行 per-head RMSNorm
 """
 
-
 import torch
 from torch import nn
 

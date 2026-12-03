@@ -35,9 +35,10 @@ def _candidate_so_paths() -> list[Path]:
   override = os.environ.get("MINIINFER_SCHEDULER_SO")
   if override:
     paths.append(Path(override))
-  build_dir = _REPO_ROOT / "build" / "cpp_scheduler"
-  if build_dir.is_dir():
-    paths.extend(sorted(build_dir.glob(f"{_MODULE_NAME}*.so")))
+  for sub in ("cpp", "cpp_scheduler"):
+    build_dir = _REPO_ROOT / "build" / sub
+    if build_dir.is_dir():
+      paths.extend(sorted(build_dir.glob(f"{_MODULE_NAME}*.so")))
   paths.extend(sorted(_REPO_ROOT.glob(f"{_MODULE_NAME}*.so")))
   return paths
 
@@ -58,6 +59,7 @@ def load_native():
     return mod
   try:
     import miniinfer_scheduler  # type: ignore[import-not-found]
+
     return miniinfer_scheduler
   except ImportError as exc:
     raise ImportError(
@@ -68,8 +70,7 @@ def load_native():
     ) from exc
 
 
-# Single-DMA packed H2D uploader (TokenSpeed `upload_packed` pattern, pure Python,
-# zero libtorch C++ extension needed).
+# Single-DMA packed H2D uploader
 _ALIGN = 256
 
 
@@ -97,7 +98,7 @@ def upload_packed(arrays: Sequence[np.ndarray], device: torch.device | str) -> l
   dev = host.to(dev_obj, non_blocking=True)
   out: list[torch.Tensor] = []
   for arr, off in zip(arrays, offsets):
-    tdtype = torch.from_numpy(arr[:0]).dtype
+    tdtype = torch.from_numpy(np.empty(0, dtype=arr.dtype)).dtype
     if arr.size == 0:
       out.append(torch.empty(arr.shape, dtype=tdtype, device=dev_obj))
     else:
@@ -135,6 +136,28 @@ class StepResult:
   retracted_ids: list[int] = field(default_factory=list)
 
 
+@dataclass
+class _PendingDecode:
+  """In-flight async decode step awaiting pinned D2H event completion (ZOS depth=1)."""
+
+  req_ids: list[str]
+  pinned_tokens: torch.Tensor
+  batch_size: int
+  done_event: torch.cuda.Event
+
+
+@contextlib.contextmanager
+def _nvtx_range(enabled: bool, name: str):
+  if not enabled:
+    yield
+    return
+  torch.cuda.nvtx.range_push(name)
+  try:
+    yield
+  finally:
+    torch.cuda.nvtx.range_pop()
+
+
 class CppControlPlane:
   """Drives `ModelRunner` from the C++20 `miniinfer_scheduler.Scheduler`."""
 
@@ -148,17 +171,20 @@ class CppControlPlane:
     page_size: int,
     enable_prefix_cache: bool = True,
     enable_mixed: bool = False,
+    overlap_depth: int = 0,
     pd_pacing_min_decodes: int = 0,
     pd_pacing_chunk_cap: int = 256,
     vocab_mask_fn: Callable[[ForwardBatch], torch.Tensor | None] | None = None,
   ):
     self.native = load_native()
     self.model_runner = model_runner
-    self.device = model_runner.device
+    self.device = torch.device(model_runner.device)
     self.page_size = int(page_size)
     self.enable_prefix_cache = bool(enable_prefix_cache)
+    self.overlap_depth = int(overlap_depth) if self.device.type == "cuda" else 0
     self.vocab_mask_fn = vocab_mask_fn
     self.hybrid = bool(getattr(model_runner.model, "manages_own_state", False))
+    self._nvtx = os.environ.get("MINIINFER_NVTX", "").strip() == "1" and self.device.type == "cuda"
 
     # Reserve page 0 as sentinel; usable pages are 1..num_pages-1.
     usable_pages = max(1, int(num_pages) - 1)
@@ -168,6 +194,7 @@ class CppControlPlane:
     cfg.max_batch_size = max(1, int(max_running))
     cfg.num_lcm_blocks = usable_pages
     cfg.decode_input_tokens = 1
+    cfg.overlap_depth = self.overlap_depth
     cfg.retraction_safe_steps = max(self.page_size, 64)
     cfg.pd_pacing_min_decodes = int(pd_pacing_min_decodes)
     cfg.pd_pacing_chunk_cap = int(pd_pacing_chunk_cap)
@@ -185,7 +212,25 @@ class CppControlPlane:
     self._client_of: dict[str, int] = {}
     self._key_of: dict[int, str] = {}
     self._admitted: set[str] = set()
+    self._finished_ids: set[str] = set()
     self._eos_token_id: int = int(getattr(model_runner.config, "eos", -1))
+
+    # ZOS depth=1 state: device-resident future token table indexed by 1-based req_pool_index
+    # plus a 2-slot pinned D2H ring so step N+1 can enqueue D2H before step N is read on CPU.
+    # _future_token_buf：GPU 上的 token 表，以 req_pool_index 寻址。
+    # _pending：上一次 decode 的请求 ID、pinned D2H buffer、batch size 和 event。
+    self._pending: _PendingDecode | None = None
+    self._slot_idx: int = 0
+    if self.device.type == "cuda":
+      self._future_token_buf: torch.Tensor | None = torch.zeros(
+        cfg.max_batch_size + 1, dtype=torch.int64, device=self.device
+      )
+      self._pinned_slots: list[torch.Tensor] = [
+        torch.empty(cfg.max_batch_size, dtype=torch.int64, pin_memory=True) for _ in range(2)
+      ]
+    else:
+      self._future_token_buf = None
+      self._pinned_slots = []
 
   def submit(
     self,
@@ -226,6 +271,8 @@ class CppControlPlane:
     self.scheduler.set_namespace_meta(int(namespace_id), meta)
 
   def cancel(self, client_id: int) -> None:
+    if self._pending is not None:
+      self._commit_pending()
     key = self._key_of.get(client_id)
     if key is None:
       return
@@ -233,8 +280,11 @@ class CppControlPlane:
     ev.request_id = key
     self.scheduler.advance([ev])
     self._admitted.discard(key)
+    self._finished_ids.discard(key)
 
   def idle(self) -> bool:
+    if self._pending is not None:
+      return False
     t = self.scheduler.telemetry()
     return (t.waiting_requests + t.active_requests + t.retracted_requests) == 0
 
@@ -246,7 +296,8 @@ class CppControlPlane:
     in_ids: list[int] = []
     pos_list: list[int] = []
     out_locs: list[int] = []
-    kv_indices: list[int] = []
+    kv_chunks: list[np.ndarray] = []
+    kv_total = 0
     kv_indptr = [0]
     kv_last_page: list[int] = []
     qo_indptr = [0]
@@ -276,8 +327,9 @@ class CppControlPlane:
         page_id = int(bt[pos // ps])
         out_locs.append(page_id * ps + (pos % ps))
 
-      kv_indices.extend(int(bt[i]) for i in range(num_pages))
-      kv_indptr.append(len(kv_indices))
+      kv_chunks.append(bt[:num_pages])
+      kv_total += num_pages
+      kv_indptr.append(kv_total)
       kv_last_page.append((seq_len - 1) % ps + 1)
       qo_indptr.append(cursor + ext)
       seq_lens.append(seq_len)
@@ -293,6 +345,11 @@ class CppControlPlane:
       result.prefill_extend_lens[client] = ext
       result.num_prefill_tokens += ext
 
+    kv_indices_arr = (
+      kv_chunks[0]
+      if len(kv_chunks) == 1
+      else (np.concatenate(kv_chunks) if kv_chunks else np.empty(0, dtype=np.int32))
+    )
     (
       t_input_ids,
       t_positions,
@@ -306,7 +363,7 @@ class CppControlPlane:
         np.asarray(in_ids, dtype=np.int64),
         np.asarray(pos_list, dtype=np.int64),
         np.asarray(out_locs, dtype=np.int64),
-        np.asarray(kv_indices, dtype=np.int32),
+        kv_indices_arr,
         np.asarray(seq_lens, dtype=np.int32),
         np.asarray(last_tok_idx, dtype=np.int64),
         np.asarray(req_pool_ids, dtype=np.int32),
@@ -373,17 +430,20 @@ class CppControlPlane:
       events.append(ev)
     return events
 
-  def _run_decodes(self, decodes, result: StepResult) -> list:
+  def _launch_decodes(self, decodes, *, use_zos: bool) -> torch.Tensor | _PendingDecode:
     ps = self.page_size
     in_ids: list[int] = []
     pos_list: list[int] = []
     out_locs: list[int] = []
-    kv_indices: list[int] = []
+    kv_chunks: list[np.ndarray] = []
+    kv_total = 0
     kv_indptr = [0]
     kv_last_page: list[int] = []
     seq_lens: list[int] = []
     seqs: list[Req] = []
     req_pool_ids: list[int] = []
+    inflight_flags: list[int] = []
+    any_inflight = False
 
     for dc in decodes:
       req = self._reqs[dc.request_id]
@@ -391,7 +451,7 @@ class CppControlPlane:
       req_pool_ids.append(int(dc.req_pool_index))
 
       bt = dc.block_tables[0]
-      # `dc.seq_len` is total tokens including `last_token_id` at position `seq_len - 1`.
+      # `dc.seq_len` is effective sequence length (including any in-flight speculative token).
       seq_len = int(dc.seq_len)
       pos = seq_len - 1
       num_pages = (seq_len + ps - 1) // ps
@@ -399,83 +459,183 @@ class CppControlPlane:
       in_ids.append(int(dc.last_token_id))
       pos_list.append(pos)
       out_locs.append(int(bt[pos // ps]) * ps + (pos % ps))
-      kv_indices.extend(int(bt[i]) for i in range(num_pages))
-      kv_indptr.append(len(kv_indices))
+      kv_chunks.append(bt[:num_pages])
+      kv_total += num_pages
+      kv_indptr.append(kv_total)
       kv_last_page.append((seq_len - 1) % ps + 1)
       seq_lens.append(seq_len)
-      result.num_decode_tokens += 1
+      if use_zos:
+        flag = 1 if dc.input_from_inflight else 0
+        inflight_flags.append(flag)
+        if flag:
+          any_inflight = True
 
-    (
-      t_input_ids,
-      t_positions,
-      t_out_loc,
-      t_kv_indices,
-      t_seq_lens,
-      t_req_pool,
-    ) = upload_packed(
-      [
-        np.asarray(in_ids, dtype=np.int64),
-        np.asarray(pos_list, dtype=np.int64),
-        np.asarray(out_locs, dtype=np.int64),
-        np.asarray(kv_indices, dtype=np.int32),
-        np.asarray(seq_lens, dtype=np.int32),
-        np.asarray(req_pool_ids, dtype=np.int32),
-      ],
-      self.device,
+    kv_indices_arr = (
+      kv_chunks[0]
+      if len(kv_chunks) == 1
+      else (np.concatenate(kv_chunks) if kv_chunks else np.empty(0, dtype=np.int32))
     )
+    upload_list = [
+      np.asarray(in_ids, dtype=np.int64),
+      np.asarray(pos_list, dtype=np.int64),
+      np.asarray(out_locs, dtype=np.int64),
+      kv_indices_arr,
+      np.asarray(seq_lens, dtype=np.int32),
+      np.asarray(req_pool_ids, dtype=np.int32),
+    ]
+    if use_zos and any_inflight:
+      upload_list.append(np.asarray(inflight_flags, dtype=np.uint8))
+
+    uploaded = upload_packed(upload_list, self.device)
+    t_input_ids, t_positions, t_out_loc, t_kv_indices, t_seq_lens, t_req_pool = uploaded[:6]
+    t_inflight = uploaded[6].bool() if (use_zos and any_inflight) else None
 
     all_greedy = all(float(r.temperature) <= 0.0 for r in seqs)
-    fb = ForwardBatch(
-      forward_mode=ForwardMode.DECODE,
-      batch_size=len(decodes),
-      input_ids=t_input_ids,
-      positions=t_positions,
-      req_pool_indices=t_req_pool,
-      out_cache_loc=t_out_loc,
-      attn_backend=self.model_runner.attn_backend,
-      all_seqs=seqs,
-      sampling_all_greedy=all_greedy,
-      sampling_all_non_greedy=not all_greedy,
-      seq_lens=t_seq_lens,
-      seq_lens_int32=t_seq_lens,
-      seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
-      max_seq_len=max(seq_lens),
-    )
-    fb.native_kv_indptr_cpu = torch.tensor(kv_indptr, dtype=torch.int32)
-    fb.native_kv_indices = t_kv_indices
-    fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
-
     with _data_plane_sync_guard():
+      if t_inflight is not None:
+        assert self._future_token_buf is not None
+        # Get N sampled tokens for N+1 Schedule
+        t_input_ids = torch.where(t_inflight, self._future_token_buf[t_req_pool], t_input_ids)
+
+      fb = ForwardBatch(
+        forward_mode=ForwardMode.DECODE,
+        batch_size=len(decodes),
+        input_ids=t_input_ids,
+        positions=t_positions,
+        req_pool_indices=t_req_pool,
+        out_cache_loc=t_out_loc,
+        attn_backend=self.model_runner.attn_backend,
+        all_seqs=seqs,
+        sampling_all_greedy=all_greedy,
+        sampling_all_non_greedy=not all_greedy,
+        seq_lens=t_seq_lens,
+        seq_lens_int32=t_seq_lens,
+        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+        max_seq_len=max(seq_lens),
+      )
+      fb.native_kv_indptr_cpu = torch.tensor(kv_indptr, dtype=torch.int32)
+      fb.native_kv_indices = t_kv_indices
+      fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
+
       out = self.model_runner.forward(fb)
       mask = self.vocab_mask_fn(fb) if self.vocab_mask_fn is not None else None
       sampled = self.model_runner.sample(out.logits, fb, vocab_mask=mask)
 
-    sampled_cpu = sampled.tolist()
+      if not use_zos:
+        return sampled
+
+      assert self._future_token_buf is not None
+      sampled_i64 = sampled if sampled.dtype == torch.int64 else sampled.to(torch.int64)
+      self._future_token_buf[t_req_pool] = sampled_i64
+      bs = len(decodes)
+      pinned = self._pinned_slots[self._slot_idx]
+      self._slot_idx ^= 1
+
+      # double buffer async copy
+      pinned[:bs].copy_(sampled_i64, non_blocking=True)
+      ev = torch.cuda.Event()
+      ev.record()
+      return _PendingDecode(
+        req_ids=[dc.request_id for dc in decodes],
+        pinned_tokens=pinned,
+        batch_size=bs,
+        done_event=ev,
+      )
+
+  def _finalize_decode_tokens(
+    self, req_ids: Sequence[str], sampled_cpu: Sequence[int], result: StepResult
+  ) -> list:
     events = []
-    for dc, tok in zip(decodes, sampled_cpu):
-      req = self._reqs[dc.request_id]
-      client = self._client_of[dc.request_id]
+    for rid, tok in zip(req_ids, sampled_cpu):
+      if rid in self._finished_ids:
+        # Speculative extra decode token for a request that already finished on step N:
+        # discard token on Python side, still notify C++ so it drops results_in_flight & pages.
+        ev = self.native.ForwardResultEvent()
+        ev.request_id = rid
+        ev.sampled_tokens = []
+        ev.finished = False
+        events.append(ev)
+        continue
+      req = self._reqs[rid]
+      client = self._client_of[rid]
       tok_i = int(tok)
       req.append_output_token(tok_i)
       hit_eos = (not req.ignore_eos) and (tok_i == self._eos_token_id)
       done = hit_eos or (len(req.output_ids) >= req.max_tokens)
 
       ev = self.native.ForwardResultEvent()
-      ev.request_id = dc.request_id
+      ev.request_id = rid
       ev.sampled_tokens = [tok_i]
       ev.finished = done
       events.append(ev)
 
       result.tokens[client] = tok_i
+      result.num_decode_tokens += 1
       if done:
+        self._finished_ids.add(rid)
         result.finished.add(client)
     return events
 
+  def _commit_pending(self, result: StepResult | None = None) -> StepResult:
+    pending = self._pending
+    self._pending = None
+    out = result if result is not None else StepResult()
+    if pending is None:
+      return out
+    with _nvtx_range(self._nvtx, "zos::commit_prev"):
+      pending.done_event.synchronize()
+      sampled_cpu = pending.pinned_tokens[: pending.batch_size].tolist()
+      events = self._finalize_decode_tokens(pending.req_ids, sampled_cpu, out)
+      if events:
+        self.scheduler.advance(events)
+    return out
+
+  def _run_decodes(self, decodes, result: StepResult) -> list:
+    with _nvtx_range(self._nvtx, "sync::decode_launch"):
+      sampled = self._launch_decodes(decodes, use_zos=False)
+      assert isinstance(sampled, torch.Tensor)
+    with _nvtx_range(self._nvtx, "sync::d2h_tolist"):
+      sampled_cpu = sampled.tolist()
+    return self._finalize_decode_tokens([dc.request_id for dc in decodes], sampled_cpu, result)
+
   def advance(self, overlap: bool = False) -> StepResult | None:
-    """Run one C++ schedule -> GPU execute -> centralized Advance() round."""
-    _ = overlap  # Single-FIFO synchronous path; overlap ForwardThread lands in Phase 2b.
-    plan = self.scheduler.next_execution_plan(time.monotonic_ns())
+    """Run one C++ schedule -> GPU execute -> centralized Advance() round.
+
+    When `overlap=True` and `overlap_depth > 0` on CUDA, runs the single-thread ZOS
+    pipeline: launches decode step N+1 (forwarding step N's GPU token via
+    `_future_token_buf`) before synchronizing and committing step N's pinned D2H.
+    """
+    use_zos = bool(overlap) and self.overlap_depth > 0 and self.device.type == "cuda"
+
+    if not use_zos:
+      if self._pending is not None:
+        return self._commit_pending()
+      with _nvtx_range(self._nvtx, "sync::plan"):
+        plan = self.scheduler.next_execution_plan(time.monotonic_ns())
+      if plan.empty() and not plan.retracted_ids:
+        return None
+      result = StepResult(
+        retracted_ids=[self._client_of[rid] for rid in plan.retracted_ids if rid in self._client_of]
+      )
+      for rid in plan.retracted_ids:
+        self._admitted.discard(rid)
+      events = []
+      if plan.prefills:
+        with _nvtx_range(self._nvtx, "sync::prefill"):
+          events.extend(self._run_prefills(plan.prefills, result))
+      if plan.decodes:
+        events.extend(self._run_decodes(plan.decodes, result))
+      if events:
+        self.scheduler.advance(events)
+      return result
+
+    # --- ZOS depth=1 single-thread overlap path ---
+    with _nvtx_range(self._nvtx, "zos::plan"):
+      plan = self.scheduler.next_execution_plan(time.monotonic_ns())
+
     if plan.empty() and not plan.retracted_ids:
+      if self._pending is not None:
+        return self._commit_pending()
       return None
 
     result = StepResult(
@@ -484,18 +644,34 @@ class CppControlPlane:
     for rid in plan.retracted_ids:
       self._admitted.discard(rid)
 
-    events = []
     if plan.prefills:
-      events.extend(self._run_prefills(plan.prefills, result))
-    if plan.decodes:
-      events.extend(self._run_decodes(plan.decodes, result))
+      # Drain any pending decode cleanly before synchronous prefill batch.
+      if self._pending is not None:
+        self._commit_pending(result)
+      with _nvtx_range(self._nvtx, "zos::prefill"):
+        events = self._run_prefills(plan.prefills, result)
+      if events:
+        self.scheduler.advance(events)
+      return result
 
-    if events:
-      self.scheduler.advance(events)
+    if plan.decodes:
+      prev_pending = self._pending
+      with _nvtx_range(self._nvtx, "zos::pack_and_launch"):
+        new_pending = self._launch_decodes(plan.decodes, use_zos=True)
+        assert isinstance(new_pending, _PendingDecode)
+      self._pending = prev_pending
+      if prev_pending is not None:
+        self._commit_pending(result)
+      self._pending = new_pending
+      return result
+
     return result
 
   def close(self) -> None:
+    if self._pending is not None:
+      self._commit_pending()
     self._reqs.clear()
     self._client_of.clear()
     self._key_of.clear()
     self._admitted.clear()
+    self._finished_ids.clear()

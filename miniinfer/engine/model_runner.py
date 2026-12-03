@@ -17,6 +17,13 @@ from miniinfer.config.model.qwen2 import Qwen2Config
 from miniinfer.config.model.qwen3 import Qwen3Config
 from miniinfer.config.model.qwen3_5 import Qwen35Config
 from miniinfer.config.model.qwen3_moe import Qwen3MoeConfig
+from miniinfer.engine.cuda_graph_runner import CudaGraphRunner
+from miniinfer.layers.attention_backend import (
+  FlashInferBackend,
+  Int8KVBackend,
+)
+from miniinfer.layers.linear import GEMM_BACKEND
+from miniinfer.layers.sample import Sampler, SamplingBatchInfo
 from miniinfer.loader.weight import load_hf_weight
 from miniinfer.models.base import BaseModelOutput
 from miniinfer.models.fused_qwen2 import Qwen2ForCausalLM
@@ -27,13 +34,6 @@ from miniinfer.models.fused_qwen3_5 import (
 )
 from miniinfer.models.fused_qwen3_moe import Qwen3MoeForCausalLM
 from miniinfer.scheduler.scheduler_batch import ForwardBatch
-from miniinfer.layers.sample import Sampler, SamplingBatchInfo
-from miniinfer.layers.linear import GEMM_BACKEND
-from miniinfer.layers.attention_backend import (
-  FlashInferBackend,
-  Int8KVBackend,
-)
-from miniinfer.engine.cuda_graph_runner import CudaGraphRunner
 from miniinfer.utils import get_logger
 from miniinfer.utils.profiler_utils import profile_methods
 
@@ -67,17 +67,15 @@ class ModelRunner:
 
     model_type = getattr(config.hf_config, "model_type", "").lower()
     architectures = getattr(config.hf_config, "architectures", []) or []
-    if model_type == "qwen2" or ("Qwen2" in config.model and model_type not in ("qwen3", "qwen3_moe")):
+    if model_type == "qwen2" or (
+      "Qwen2" in config.model and model_type not in ("qwen3", "qwen3_moe")
+    ):
       self.model_config: PretrainedConfig = Qwen2Config.from_pretrained(config.model)
-      self.model = Qwen2ForCausalLM(
-        self.model_config, device=self.device, precision=config.dtype
-      )
+      self.model = Qwen2ForCausalLM(self.model_config, device=self.device, precision=config.dtype)
       logger.info("Initialized Qwen2Model")
     elif model_type == "qwen3":
       self.model_config: PretrainedConfig = Qwen3Config.from_pretrained(config.model)
-      self.model = Qwen3ForCausalLM(
-        self.model_config, device=self.device, precision=config.dtype
-      )
+      self.model = Qwen3ForCausalLM(self.model_config, device=self.device, precision=config.dtype)
       logger.info("Initialized Qwen3Model")
     elif model_type == "qwen3_moe" or "Qwen3MoeForCausalLM" in architectures:
       self.model_config: PretrainedConfig = Qwen3MoeConfig.from_pretrained(config.model)
@@ -287,10 +285,7 @@ class ModelRunner:
         max_batch_size: Maximum batch size to capture (typically max_num_seqs)
         max_context_len: Maximum context length for block table sizing
     """
-    if (
-      self.kv_cache_mgr is not None
-      and getattr(self.kv_cache_mgr, "kv_dtype", None) == torch.int8
-    ):
+    if self.kv_cache_mgr is not None and getattr(self.kv_cache_mgr, "kv_dtype", None) == torch.int8:
       # int8 KV 的 attention 走 MiniInfer 自己的内核（输出/workspace 每次调用分配），
       # 图路径没有收益也未被验证；这条实验性路径先只跑 eager（dense 与 hybrid 都适用）。
       logger.info("int8 KV: CUDA Graph disabled（decode/图路径未验证，走 eager）")
@@ -351,14 +346,19 @@ class ModelRunner:
     # tests/unittests/test_qwen35_engine_e2e.py::test_hybrid_decode_graph_matches_eager 逐 token
     # 断言「图 == eager」且 ``replays > 0``；捕获失败/显存不足回落 eager（纯加速路径）。
     if _os.getenv("MINIINFER_HYBRID_DECODE_CG", "1").strip().lower() in (
-      "0", "false", "off", "no",
+      "0",
+      "false",
+      "off",
+      "no",
     ):
       logger.info("Hybrid decode CUDA graph disabled (MINIINFER_HYBRID_DECODE_CG=0)")
       return
     # 池在 wrapper 的内层 Qwen35Model 上（逐层张量在那里）
     inner = getattr(self.model, "model", self.model)
     model = self.model
-    if getattr(inner, "active_state_pool", None) is None and not hasattr(self.model, "attach_engine_cache"):
+    if getattr(inner, "active_state_pool", None) is None and not hasattr(
+      self.model, "attach_engine_cache"
+    ):
       logger.info("Hybrid decode CUDA graph skipped: 不是自管状态模型")
       return
     if getattr(inner, "active_state_pool", None) is None:
@@ -393,7 +393,8 @@ class ModelRunner:
         self.model._decode_graph_runner = runner
         logger.info(
           "Hybrid decode CUDA graph ready: bs=%s (pad_slot=%d)",
-          sorted(runner.graphs), runner.pad_slot,
+          sorted(runner.graphs),
+          runner.pad_slot,
         )
       else:
         logger.info("Hybrid decode CUDA graph: 没捕到任何 batch size；decode 走 eager")
@@ -465,6 +466,7 @@ class ModelRunner:
     # avoids three unused H2D copies; masks and extend selection above still apply.
     if getattr(batch, "sampling_all_greedy", False):
       from miniinfer.layers.greedy_sampling import checked_argmax
+
       return checked_argmax(logits_for_sampling)
 
     # Use pre-built sampling params from ForwardBatch to avoid per-step H2D

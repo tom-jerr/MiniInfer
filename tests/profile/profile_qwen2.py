@@ -1,11 +1,12 @@
 import argparse
-import torch
+import os
+import sys
+
 import numpy as np
 import pandas as pd
+import torch
+from torch.profiler import ProfilerActivity, profile, record_function
 from transformers import AutoModelForCausalLM
-import sys
-import os
-from torch.profiler import profile, record_function, ProfilerActivity
 
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -88,7 +89,7 @@ def main():
       args.seq_len,
       f"{avg_latency:.3f}",
       f"{std_latency:.3f}",
-      f"{model_size_bytes/1e9:.3f}",
+      f"{model_size_bytes / 1e9:.3f}",
       f"{bandwidth:.2f}",
     ],
   }

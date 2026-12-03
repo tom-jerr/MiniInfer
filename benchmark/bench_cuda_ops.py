@@ -75,13 +75,16 @@ def bench_graph(fn, iters: int, warmup: int) -> float | None:
 def report(label: str, ours_us: float, base_us: float, extra: str = "") -> None:
   speedup = base_us / ours_us if ours_us > 0 else 0.0
   verdict = "ours" if speedup > 1.05 else ("baseline" if speedup < 0.95 else "tie")
-  print(f"  {label:<30} ours {ours_us:9.2f} us  base {base_us:9.2f} us  {speedup:5.2f}x"
-        f"  {verdict:<8} {extra}")
+  print(
+    f"  {label:<30} ours {ours_us:9.2f} us  base {base_us:9.2f} us  {speedup:5.2f}x"
+    f"  {verdict:<8} {extra}"
+  )
 
 
 # ---------------------------------------------------------------------------
 # rope
 # ---------------------------------------------------------------------------
+
 
 def bench_rope(args) -> None:
   from miniinfer.layers import position_encoding as pe
@@ -106,6 +109,7 @@ def bench_rope(args) -> None:
           original = pe._cuda_rope
           pe._cuda_rope = lambda: None  # force the engine's torch fallback
           try:
+
             def baseline(module=module, positions=positions, q_ref=q_ref, k_ref=k_ref) -> None:
               module.forward(positions, q_ref, k_ref)
           finally:
@@ -129,6 +133,7 @@ def bench_rope(args) -> None:
 # ---------------------------------------------------------------------------
 # store_kv_cache
 # ---------------------------------------------------------------------------
+
 
 def bench_store(args) -> None:
   print("\n== store_kv_cache: CuTe paged scatter vs index_copy_ ==")
@@ -156,13 +161,18 @@ def bench_store(args) -> None:
         baseline()
         exact = torch.equal(k_cache, k_ref) and torch.equal(v_cache, v_ref)
         moved = tokens * heads * head_dim * 2 * 2 / 1e6  # bytes, K and V
-        report(f"{str(dtype).split('.')[-1]} {heads}x{head_dim} tok={tokens}", ours_us, base_us,
-               f"{moved / ours_us * 1e3:5.0f} vs {moved / base_us * 1e3:5.0f} GB/s  exact={exact}")
+        report(
+          f"{str(dtype).split('.')[-1]} {heads}x{head_dim} tok={tokens}",
+          ours_us,
+          base_us,
+          f"{moved / ours_us * 1e3:5.0f} vs {moved / base_us * 1e3:5.0f} GB/s  exact={exact}",
+        )
 
 
 # ---------------------------------------------------------------------------
 # gemm
 # ---------------------------------------------------------------------------
+
 
 def bench_gemm(args) -> None:
   print("\n== gemm: CuTe GEMV (small M) / CUTLASS collective (large M) vs cuBLAS ==")
@@ -185,12 +195,18 @@ def bench_gemm(args) -> None:
         results.append((name, ours_us, base_us, flops))
       wins = sum(1 for _, ours_us, base_us, _ in results if ours_us < base_us)
       graph = bench_graph(lambda a=x, b=weight: ops.gemm(a, b), args.iters, args.warmup)
-      print(f"  {str(dtype).split('.')[-1]} M={rows:<5} ours wins {wins}/{len(results)}"
-            + (f"  (in-graph {graph:.2f} us)" if graph is not None else ""))
+      print(
+        f"  {str(dtype).split('.')[-1]} M={rows:<5} ours wins {wins}/{len(results)}"
+        + (f"  (in-graph {graph:.2f} us)" if graph is not None else "")
+      )
       for name, ours_us, base_us, flops in results:
-        report(f"    {name}", ours_us, base_us,
-               f"{flops / (ours_us * 1e-6) / 1e12:5.2f} vs {flops / (base_us * 1e-6) / 1e12:5.2f}"
-               " TFLOP/s")
+        report(
+          f"    {name}",
+          ours_us,
+          base_us,
+          f"{flops / (ours_us * 1e-6) / 1e12:5.2f} vs {flops / (base_us * 1e-6) / 1e12:5.2f}"
+          " TFLOP/s",
+        )
 
 
 def main() -> None:

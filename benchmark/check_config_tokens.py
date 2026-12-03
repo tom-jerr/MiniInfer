@@ -13,6 +13,7 @@ Usage:
   # 对比两个配置（逐 token）：
   .venv/bin/python benchmark/check_config_tokens.py --compare /tmp/a.json /tmp/b.json
 """
+
 from __future__ import annotations
 
 import argparse
@@ -24,7 +25,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
-
 from benchmark.bench_agent_multiturn import (
   GEN_PROMPT,
   TURN_CLOSE,
@@ -34,6 +34,7 @@ from benchmark.bench_agent_multiturn import (
   select_sessions,
   session_segments,
 )
+
 from miniinfer.engine.llm_engine import LLMEngine
 from miniinfer.utils.sampling_params import SamplingParams
 
@@ -77,7 +78,8 @@ def run_streams(args) -> dict:
       if not active:
         break
       prompts = [
-        (prepared[i]["system"] + prepared[i]["segments"][0] + gen) if turn == 0
+        (prepared[i]["system"] + prepared[i]["segments"][0] + gen)
+        if turn == 0
         else (histories[i] + prepared[i]["segments"][turn] + gen)
         for i in active
       ]
@@ -125,9 +127,7 @@ def compare(left: dict, right: dict) -> dict:
         (i for i, (x, y) in enumerate(zip(a or [], b or [])) if x != y),
         min(len(a or []), len(b or [])),
       )
-      diverged.append(
-        {"key": key, "first_divergence": first, "left": a, "right": b}
-      )
+      diverged.append({"key": key, "first_divergence": first, "left": a, "right": b})
   return {
     "n_requests": len(keys),
     "n_diverged": len(diverged),
@@ -137,8 +137,9 @@ def compare(left: dict, right: dict) -> dict:
 
 
 def main() -> None:
-  ap = argparse.ArgumentParser(description=__doc__,
-                               formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
   ap.add_argument("--model", default="/home/lzy/models/Qwen3-0.6B")
   ap.add_argument("--dtype", choices=("fp16", "bf16"), default="fp16")
   ap.add_argument("--data-dir", default="benchmark/data/agent_multiturn")
@@ -153,12 +154,21 @@ def main() -> None:
   ap.add_argument("--page-size", type=int, default=16)
   ap.add_argument("--chunked-prefill-size", type=int, default=0, help="0 = 关闭分块 prefill")
   ap.add_argument("--enable-overlap", action="store_true")
-  ap.add_argument("--max-total-tokens", type=int, default=0,
-                  help="0 = 由 gpu-util 探测决定；>0 时两臂必须同值，否则重算差异会伪装成配置差异")
+  ap.add_argument(
+    "--max-total-tokens",
+    type=int,
+    default=0,
+    help="0 = 由 gpu-util 探测决定；>0 时两臂必须同值，否则重算差异会伪装成配置差异",
+  )
   ap.add_argument("--cuda-graph", action="store_true")
   ap.add_argument("--out", default=None)
-  ap.add_argument("--compare", nargs=2, default=None, metavar=("LEFT", "RIGHT"),
-                  help="比较两份已有结果，不再启动引擎")
+  ap.add_argument(
+    "--compare",
+    nargs=2,
+    default=None,
+    metavar=("LEFT", "RIGHT"),
+    help="比较两份已有结果，不再启动引擎",
+  )
   args = ap.parse_args()
 
   if args.compare:
@@ -166,8 +176,10 @@ def main() -> None:
     right = json.loads(Path(args.compare[1]).read_text())
     verdict = compare(left, right)
     print(json.dumps(verdict, ensure_ascii=False)[:4000])
-    print(f"[compare] {args.compare[0]} vs {args.compare[1]}: "
-          f"{verdict['n_requests']} requests, {verdict['n_diverged']} diverged")
+    print(
+      f"[compare] {args.compare[0]} vs {args.compare[1]}: "
+      f"{verdict['n_requests']} requests, {verdict['n_diverged']} diverged"
+    )
     raise SystemExit(0 if verdict["identical"] else 1)
 
   payload = run_streams(args)

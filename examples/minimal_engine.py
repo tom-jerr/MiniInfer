@@ -92,7 +92,7 @@ def main():
     print("=" * 50)
 
     for i, (prompt, output) in enumerate(zip(prompts, outputs)):
-      print(f"\n[Prompt {i+1}]: {prompt}")
+      print(f"\n[Prompt {i + 1}]: {prompt}")
       print(f"[Response]: {output['text']}")
       print(f"[Token count]: {len(output['token_ids'])}")
       print("-" * 50)

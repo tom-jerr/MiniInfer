@@ -323,12 +323,16 @@ class CudaGraphRunner:
             "(forward_batch.max_seq_len / forward_batch.seq_lens_cpu / forward_batch.all_seqs). "
             "Refusing to fall back to CUDA `.item()` which would sync and break overlap."
           )
+    use_native_ragged = (
+      forward_batch.native_kv_indices is not None
+      and getattr(self.attn_backend, "update_native_cuda_graph_metadata", None) is not None
+    )
     actual_blocks = forward_batch.native_block_table
-    if actual_blocks is None:
+    if actual_blocks is None and not use_native_ragged:
       actual_block_table = self.kv_cache_mgr.get_page_table(forward_batch, max_seq_len_k)
-      actual_blocks = (
-        actual_block_table[:, :: self.page_size].contiguous() // self.page_size
-      ).to(torch.int32)
+      actual_blocks = (actual_block_table[:, :: self.page_size].contiguous() // self.page_size).to(
+        torch.int32
+      )
 
     # Copy actual data into static buffers
     captured.input_ids[:actual_bs].copy_(forward_batch.input_ids)
@@ -351,11 +355,12 @@ class CudaGraphRunner:
     if forward_batch.req_pool_indices is not None:
       captured.req_pool_indices[:actual_bs].copy_(forward_batch.req_pool_indices)
 
-    # Copy block table (may have fewer columns than max)
-    num_blocks = actual_blocks.shape[1]
-    captured.block_table[:actual_bs, :num_blocks].copy_(actual_blocks)
-    if num_blocks < captured.block_table.shape[1]:
-      captured.block_table[:actual_bs, num_blocks:].zero_()
+    # Copy block table (may have fewer columns than max; skipped when native ragged metadata is used)
+    if actual_blocks is not None:
+      num_blocks = actual_blocks.shape[1]
+      captured.block_table[:actual_bs, :num_blocks].copy_(actual_blocks)
+      if num_blocks < captured.block_table.shape[1]:
+        captured.block_table[:actual_bs, num_blocks:].zero_()
 
     # Pad remaining slots if needed
     if actual_bs < padded_bs:
@@ -366,7 +371,8 @@ class CudaGraphRunner:
       captured.seq_lens_int64[actual_bs:padded_bs] = captured.seq_lens_int64[0]
       captured.out_cache_loc[actual_bs:padded_bs] = captured.out_cache_loc[0]
       captured.req_pool_indices[actual_bs:padded_bs] = captured.req_pool_indices[0]
-      captured.block_table[actual_bs:padded_bs] = captured.block_table[0]
+      if actual_blocks is not None:
+        captured.block_table[actual_bs:padded_bs] = captured.block_table[0]
 
     # Update metadata for attention backend with actual max_seq_len_k
     # Use the precomputed max_seq_len_k to avoid GPU sync

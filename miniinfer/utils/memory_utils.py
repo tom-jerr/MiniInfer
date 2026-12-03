@@ -71,13 +71,7 @@ def get_kv_cache_bytes_per_token(
     text_cfg.hidden_size // text_cfg.num_attention_heads,
   )
   num_layers = int(layers) if layers else int(text_cfg.num_hidden_layers)
-  bytes_per_token = (
-    2
-    * num_layers
-    * text_cfg.num_key_value_heads
-    * head_dim
-    * dtype_size
-  )
+  bytes_per_token = 2 * num_layers * text_cfg.num_key_value_heads * head_dim * dtype_size
   if kv_dtype == torch.int8:
     # int8 KV 另有一张 fp32 scale 平面：每个 (token, kv_head) 行一个 absmax scale，
     # K/V 各一份 ⇒ 每层多 2 * kv_heads * 4 字节。漏算会让预算超发（池建不起来或 OOM）。

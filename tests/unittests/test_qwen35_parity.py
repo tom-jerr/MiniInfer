@@ -33,11 +33,80 @@ PROMPT_TEXT = (
   "detailed and thoughtful explanation."
 )
 PROMPT_IDS = [
-  760, 3712, 314, 279, 12386, 19825, 42824, 777, 1056, 264, 15706, 1578, 13, 733, 264, 2342,
-  22157, 11, 10033, 279, 1822, 10814, 314, 1141, 17177, 11, 20434, 383, 6739, 321, 6079, 9085,
-  13, 5044, 381, 61446, 321, 5759, 678, 4087, 430, 264, 2716, 1103, 440, 2250, 16916, 3387, 11,
-  321, 1179, 59987, 678, 31626, 303, 799, 1534, 11316, 364, 30246, 13, 9442, 488, 1546, 1691,
-  303, 11573, 364, 678, 11346, 321, 41251, 15673, 13,
+  760,
+  3712,
+  314,
+  279,
+  12386,
+  19825,
+  42824,
+  777,
+  1056,
+  264,
+  15706,
+  1578,
+  13,
+  733,
+  264,
+  2342,
+  22157,
+  11,
+  10033,
+  279,
+  1822,
+  10814,
+  314,
+  1141,
+  17177,
+  11,
+  20434,
+  383,
+  6739,
+  321,
+  6079,
+  9085,
+  13,
+  5044,
+  381,
+  61446,
+  321,
+  5759,
+  678,
+  4087,
+  430,
+  264,
+  2716,
+  1103,
+  440,
+  2250,
+  16916,
+  3387,
+  11,
+  321,
+  1179,
+  59987,
+  678,
+  31626,
+  303,
+  799,
+  1534,
+  11316,
+  364,
+  30246,
+  13,
+  9442,
+  488,
+  1546,
+  1691,
+  303,
+  11573,
+  364,
+  678,
+  11346,
+  321,
+  41251,
+  15673,
+  13,
 ]
 N_NEW_TOKENS = 32
 DEVICE = torch.device("cuda")
@@ -92,7 +161,14 @@ def test_config_from_hf_dir():
   assert config.rotary_dim == 64  # partial_rotary_factor=0.25
   assert config.layer_types.count("full_attention") == 6
   assert config.layer_types.count("linear_attention") == 18
-  assert [i for i, t in enumerate(config.layer_types) if t == "full_attention"] == [3, 7, 11, 15, 19, 23]
+  assert [i for i, t in enumerate(config.layer_types) if t == "full_attention"] == [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+  ]
   assert config.linear_num_key_heads == 16 and config.linear_num_value_heads == 16
   assert config.tie_word_embeddings is True  # 0.8B checkpoint 无 lm_head.weight
 
@@ -133,7 +209,9 @@ def test_greedy_32_tokens_match(hf_model, mi_model):
       step_diffs.append(_logits_diff(hf_out.logits[:, -1], mi_out.logits[:, -1]))
       hf_token = hf_out.logits[:, -1].argmax(-1)
       mi_token = mi_out.logits[:, -1].argmax(-1)
-      assert hf_token.item() == mi_token.item(), f"step {i}: hf={hf_token.item()} mi={mi_token.item()}"
+      assert hf_token.item() == mi_token.item(), (
+        f"step {i}: hf={hf_token.item()} mi={mi_token.item()}"
+      )
       hf_tokens.append(hf_token.item())
       mi_tokens.append(mi_token.item())
 

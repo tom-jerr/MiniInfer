@@ -1,9 +1,10 @@
 import os
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+
 from kernels.triton.rotary_embedding import apply_rotary_embedding as _apply_rotary_embedding_triton
-from typing import Union, Optional, Tuple
 
 
 def _cuda_rope():

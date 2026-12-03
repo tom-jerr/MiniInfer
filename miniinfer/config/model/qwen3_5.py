@@ -54,7 +54,9 @@ class Qwen35Config(PretrainedConfig):
     self.intermediate_size = intermediate_size
     self.num_hidden_layers = num_hidden_layers
     self.num_attention_heads = num_attention_heads
-    self.num_key_value_heads = num_attention_heads if num_key_value_heads is None else num_key_value_heads
+    self.num_key_value_heads = (
+      num_attention_heads if num_key_value_heads is None else num_key_value_heads
+    )
     self.head_dim = head_dim
 
     self.full_attention_interval = full_attention_interval
@@ -134,7 +136,9 @@ class Qwen35Config(PretrainedConfig):
     partial_rotary_factor = rope_parameters.get(
       "partial_rotary_factor", getattr(cfg, "partial_rotary_factor", 1.0)
     )
-    mrope_section = rope_parameters.get("mrope_section", getattr(cfg, "mrope_section", [11, 11, 10]))
+    mrope_section = rope_parameters.get(
+      "mrope_section", getattr(cfg, "mrope_section", [11, 11, 10])
+    )
 
     tie_word_embeddings = getattr(hf_config, "tie_word_embeddings", None)
     if tie_word_embeddings is None:

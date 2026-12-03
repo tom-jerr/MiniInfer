@@ -3,6 +3,7 @@
 随机 token ids、256 seqs、输入 100-1024、输出 100-1024、temperature=0.6、ignore_eos。
 warmup 后计时，throughput = 总输出 token / 时间。
 """
+
 import argparse
 import os
 import time
@@ -54,7 +55,9 @@ def main():
   engine.stop()
 
   total_tokens = sum(sp.max_tokens for sp in sampling_params)
-  print(f"[MiniInfer] Total: {total_tokens}tok, Time: {dt:.2f}s, Throughput: {total_tokens/dt:.2f}tok/s")
+  print(
+    f"[MiniInfer] Total: {total_tokens}tok, Time: {dt:.2f}s, Throughput: {total_tokens / dt:.2f}tok/s"
+  )
 
 
 if __name__ == "__main__":

@@ -98,9 +98,7 @@ class HybridDecodeGraphRunner:
       positions=torch.zeros(batch_size, dtype=torch.int64, device=dev),
       out_cache_loc=torch.zeros(batch_size, dtype=torch.int64, device=dev),
       req_pool_indices=torch.zeros(batch_size, dtype=torch.int64, device=dev),
-      block_table=torch.zeros(
-        batch_size, self.max_blocks_per_seq, dtype=torch.int32, device=dev
-      ),
+      block_table=torch.zeros(batch_size, self.max_blocks_per_seq, dtype=torch.int32, device=dev),
       cache_seqlens=torch.zeros(batch_size, dtype=torch.int32, device=dev),
       output_logits=torch.zeros(batch_size, self.vocab_size, dtype=self.dtype, device=dev),
       seq_lens_int64=torch.zeros(batch_size, dtype=torch.int64, device=dev),
@@ -143,16 +141,12 @@ class HybridDecodeGraphRunner:
         torch.cuda.synchronize()
         with torch.no_grad():
           # warmup（Triton/cutlass 的首次编译与 autotune 必须在捕获前发生）
-          out = self.model.forward_decode_graph(
-            captured.input_ids, captured.positions, graph_batch
-          )
+          out = self.model.forward_decode_graph(captured.input_ids, captured.positions, graph_batch)
           captured.output_logits.copy_(out.logits)
         torch.cuda.synchronize()
 
         with torch.cuda.graph(captured.graph):
-          out = self.model.forward_decode_graph(
-            captured.input_ids, captured.positions, graph_batch
-          )
+          out = self.model.forward_decode_graph(captured.input_ids, captured.positions, graph_batch)
           captured.output_logits.copy_(out.logits)
         torch.cuda.synchronize()
         self.graphs[batch_size] = captured

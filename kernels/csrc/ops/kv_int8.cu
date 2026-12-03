@@ -25,15 +25,15 @@
 // The same tiling with a 16-bit cache dtype (`attention_kv_f16`) is the
 // bandwidth control for the benchmark.
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_pipeline.h>
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_pipeline.h>
 
 #include "../common.h"
 
@@ -112,10 +112,9 @@ constexpr int kWriteThreads = 128;
 constexpr int kCachedChunks = 2;
 
 template <typename T>
-__device__ __forceinline__ void QuantizeRowInt8(const T* __restrict__ src,
-                                                int8_t* __restrict__ dst,
-                                                float* __restrict__ scale_out, int head_dim,
-                                                int lane, bool vectorized) {
+__device__ __forceinline__ void QuantizeRowInt8(const T* __restrict__ src, int8_t* __restrict__ dst,
+                                                float* __restrict__ scale_out, int head_dim, int lane,
+                                                bool vectorized) {
   constexpr int kElems = kVecElems<T>;
   float amax = 0.0f;
   if (vectorized) {
@@ -149,8 +148,7 @@ __device__ __forceinline__ void QuantizeRowInt8(const T* __restrict__ src,
           int8_t quantized[kElems];
 #pragma unroll
           for (int i = 0; i < kElems; ++i) {
-            quantized[i] = static_cast<int8_t>(
-                ClampInt8(__float2int_rn(cached[c][i] * inverse)));
+            quantized[i] = static_cast<int8_t>(ClampInt8(__float2int_rn(cached[c][i] * inverse)));
           }
           memcpy(dst + v * kElems, quantized, kElems);
         }
@@ -177,8 +175,7 @@ __device__ __forceinline__ void QuantizeRowInt8(const T* __restrict__ src,
       int8_t quantized[kElems];
 #pragma unroll
       for (int i = 0; i < kElems; ++i) {
-        quantized[i] =
-            static_cast<int8_t>(ClampInt8(__float2int_rn(ToFloat<T>::cvt(vals[i]) * inverse)));
+        quantized[i] = static_cast<int8_t>(ClampInt8(__float2int_rn(ToFloat<T>::cvt(vals[i]) * inverse)));
       }
       memcpy(dst + v * kElems, quantized, kElems);
     }
@@ -218,12 +215,10 @@ __global__ __launch_bounds__(kWriteThreads) void StoreKVInt8Kernel(
   float* v_scale_row = v_scales + slot * heads;
 
   for (int head = warp; head < heads; head += warps) {
-    QuantizeRowInt8(key_row + static_cast<int64_t>(head) * head_dim,
-                    k_row + static_cast<int64_t>(head) * head_dim, k_scale_row + head, head_dim,
-                    lane, vectorized);
-    QuantizeRowInt8(value_row + static_cast<int64_t>(head) * head_dim,
-                    v_row + static_cast<int64_t>(head) * head_dim, v_scale_row + head, head_dim,
-                    lane, vectorized);
+    QuantizeRowInt8(key_row + static_cast<int64_t>(head) * head_dim, k_row + static_cast<int64_t>(head) * head_dim,
+                    k_scale_row + head, head_dim, lane, vectorized);
+    QuantizeRowInt8(value_row + static_cast<int64_t>(head) * head_dim, v_row + static_cast<int64_t>(head) * head_dim,
+                    v_scale_row + head, head_dim, lane, vectorized);
   }
 }
 
@@ -282,9 +277,10 @@ constexpr int SplitStateStride() {
 
 //: Merge `splits` partial online-softmax states into the attention output.
 template <typename T, int kHeadDim, int kGroup>
-__global__ __launch_bounds__(kAttnThreads) void CombineAttentionSplitsKernel(
-    const float* __restrict__ workspace, T* __restrict__ out, int splits, int items_total,
-    int items_per_req, int q_heads, int q_item_stride) {
+__global__ __launch_bounds__(kAttnThreads) void CombineAttentionSplitsKernel(const float* __restrict__ workspace,
+                                                                             T* __restrict__ out, int splits,
+                                                                             int items_total, int items_per_req,
+                                                                             int q_heads, int q_item_stride) {
   constexpr int kLanes = kLanesPerRow<kHeadDim>;
   constexpr int kStride = SplitStateStride<kHeadDim, kGroup>();
   constexpr int kAccFloats = kGroup * 32 * kLanes;
@@ -296,8 +292,7 @@ __global__ __launch_bounds__(kAttnThreads) void CombineAttentionSplitsKernel(
   const int request = item / items_per_req;
   const int q0 = (item - request * items_per_req) * q_item_stride;
   const float* const item_state = workspace + static_cast<int64_t>(item) * splits * kStride;
-  T* const out_row =
-      out + (static_cast<int64_t>(request) * q_heads + q0) * kHeadDim + lane * kLanes;
+  T* const out_row = out + (static_cast<int64_t>(request) * q_heads + q0) * kHeadDim + lane * kLanes;
 
 #pragma unroll
   for (int g = 0; g < kGroup; ++g) {
@@ -326,13 +321,11 @@ __global__ __launch_bounds__(kAttnThreads) void CombineAttentionSplitsKernel(
 
 template <typename T, typename CacheT, int kHeadDim, int kGroup>
 __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
-    const T* __restrict__ q, const CacheT* __restrict__ k_cache,
-    const CacheT* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ page_table,
-    const int32_t* __restrict__ seq_lens, T* __restrict__ out,
-    float* __restrict__ workspace, int kv_heads, int q_heads,
-    int page_size, int max_pages, int64_t q_row_stride, int items_total, int items_per_req,
-    int q_item_stride, int kv_item_stride, int splits, float softmax_scale) {
+    const T* __restrict__ q, const CacheT* __restrict__ k_cache, const CacheT* __restrict__ v_cache,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales, const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ seq_lens, T* __restrict__ out, float* __restrict__ workspace, int kv_heads, int q_heads,
+    int page_size, int max_pages, int64_t q_row_stride, int items_total, int items_per_req, int q_item_stride,
+    int kv_item_stride, int splits, float softmax_scale) {
   constexpr bool kQuantized = sizeof(CacheT) == 1;
   constexpr int kRows = kTileRows<CacheT, kHeadDim>;
   constexpr int kStagesCount = kStages;
@@ -373,16 +366,14 @@ __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
   const int row_begin = split * chunk_rows;
   const int row_end = min(row_begin + chunk_rows, seq_len);
   const int first_tile = row_begin / kRows;
-  const int num_tiles =
-      row_end > row_begin ? (row_end + kRows - 1) / kRows - first_tile : 0;
+  const int num_tiles = row_end > row_begin ? (row_end + kRows - 1) / kRows - first_tile : 0;
 
   // q 只保证行内连续（模型把融合 qkv 的切分视图直接传进来），写回的 out 则必须紧凑
   // （由 Python 包装按 shape 分配）⇒ 载入与写回各用各的行步长。
-  const int64_t q_base = static_cast<int64_t>(request) * q_row_stride +
-                         static_cast<int64_t>(q0) * kHeadDim +
+  const int64_t q_base = static_cast<int64_t>(request) * q_row_stride + static_cast<int64_t>(q0) * kHeadDim +
                          static_cast<int64_t>(lane) * kLanes;
-  const int64_t out_base = (static_cast<int64_t>(request) * q_heads + q0) * kHeadDim +
-                           static_cast<int64_t>(lane) * kLanes;
+  const int64_t out_base =
+      (static_cast<int64_t>(request) * q_heads + q0) * kHeadDim + static_cast<int64_t>(lane) * kLanes;
 
   float qf[kGroup][kLanes];
 #pragma unroll
@@ -408,40 +399,30 @@ __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
       const int t = t0 + lane;
       const int page = t / page_size;
       const int offset = t - page * page_size;
-      row_slot[lane] = static_cast<int32_t>(__ldg(page_table + request * max_pages + page)) *
-                           page_size +
-                       offset;
+      row_slot[lane] = static_cast<int32_t>(__ldg(page_table + request * max_pages + page)) * page_size + offset;
     }
     __syncwarp();
-    const int64_t stage_bytes =
-        static_cast<int64_t>(stage) * kRows * kHeadDim * static_cast<int>(sizeof(CacheT));
+    const int64_t stage_bytes = static_cast<int64_t>(stage) * kRows * kHeadDim * static_cast<int>(sizeof(CacheT));
     int8_t* const k_stage_tile = k_tile + stage_bytes;
     int8_t* const v_stage_tile = v_tile + stage_bytes;
     const int8_t* const k_cache_bytes = reinterpret_cast<const int8_t*>(k_cache);
     const int8_t* const v_cache_bytes = reinterpret_cast<const int8_t*>(v_cache);
     // Byte offset of this warp's KV head inside a cache row; the lane's own
     // element slice belongs to the compute phase, not to the 16-byte chunks.
-    const int64_t cache_head_bytes =
-        static_cast<int64_t>(kv_head) * kHeadDim * static_cast<int>(sizeof(CacheT));
+    const int64_t cache_head_bytes = static_cast<int64_t>(kv_head) * kHeadDim * static_cast<int>(sizeof(CacheT));
     for (int i = lane; i < rows * kVecs; i += 32) {
       const int r = i / kVecs;
       const int v = i - r * kVecs;
-      const int64_t row_bytes =
-          static_cast<int64_t>(row_slot[r]) * k_row_stride * static_cast<int>(sizeof(CacheT));
-      const int64_t row_offset =
-          static_cast<int64_t>(r) * kHeadDim * static_cast<int>(sizeof(CacheT)) + v * 16;
-      __pipeline_memcpy_async(k_stage_tile + row_offset,
-                              k_cache_bytes + row_bytes + cache_head_bytes + v * 16, 16);
-      __pipeline_memcpy_async(v_stage_tile + row_offset,
-                              v_cache_bytes + row_bytes + cache_head_bytes + v * 16, 16);
+      const int64_t row_bytes = static_cast<int64_t>(row_slot[r]) * k_row_stride * static_cast<int>(sizeof(CacheT));
+      const int64_t row_offset = static_cast<int64_t>(r) * kHeadDim * static_cast<int>(sizeof(CacheT)) + v * 16;
+      __pipeline_memcpy_async(k_stage_tile + row_offset, k_cache_bytes + row_bytes + cache_head_bytes + v * 16, 16);
+      __pipeline_memcpy_async(v_stage_tile + row_offset, v_cache_bytes + row_bytes + cache_head_bytes + v * 16, 16);
     }
     if constexpr (kQuantized) {
       for (int r = lane; r < rows; r += 32) {
         const int64_t scale_index = static_cast<int64_t>(row_slot[r]) * kv_heads + kv_head;
-        __pipeline_memcpy_async(k_scale_tile + static_cast<int64_t>(stage) * kRows + r,
-                                k_scales + scale_index, 4);
-        __pipeline_memcpy_async(v_scale_tile + static_cast<int64_t>(stage) * kRows + r,
-                                v_scales + scale_index, 4);
+        __pipeline_memcpy_async(k_scale_tile + static_cast<int64_t>(stage) * kRows + r, k_scales + scale_index, 4);
+        __pipeline_memcpy_async(v_scale_tile + static_cast<int64_t>(stage) * kRows + r, v_scales + scale_index, 4);
       }
     }
   };
@@ -480,10 +461,10 @@ __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
     __pipeline_wait_prior(kStagesCount - 1);
     __syncwarp();
 
-    const CacheT* k_stage = reinterpret_cast<const CacheT*>(
-        k_tile + static_cast<int64_t>(stage) * kRows * kHeadDim * sizeof(CacheT));
-    const CacheT* v_stage = reinterpret_cast<const CacheT*>(
-        v_tile + static_cast<int64_t>(stage) * kRows * kHeadDim * sizeof(CacheT));
+    const CacheT* k_stage =
+        reinterpret_cast<const CacheT*>(k_tile + static_cast<int64_t>(stage) * kRows * kHeadDim * sizeof(CacheT));
+    const CacheT* v_stage =
+        reinterpret_cast<const CacheT*>(v_tile + static_cast<int64_t>(stage) * kRows * kHeadDim * sizeof(CacheT));
     const float* k_scales_stage = k_scale_tile + static_cast<int64_t>(stage) * kRows;
     const float* v_scales_stage = v_scale_tile + static_cast<int64_t>(stage) * kRows;
 
@@ -535,8 +516,7 @@ __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
       const float inverse = running_sum[g] > 0.0f ? 1.0f / running_sum[g] : 0.0f;
 #pragma unroll
       for (int i = 0; i < kLanes; ++i) {
-        out[out_base + static_cast<int64_t>(g) * kHeadDim + i] =
-            FromFloat<T>::cvt(acc_o[g][i] * inverse);
+        out[out_base + static_cast<int64_t>(g) * kHeadDim + i] = FromFloat<T>::cvt(acc_o[g][i] * inverse);
       }
     }
     return;
@@ -544,8 +524,7 @@ __global__ __launch_bounds__(kAttnThreads) void PagedDecodeAttentionKernel(
 
   // Sequence split: hand the online-softmax state to the merge kernel.
   constexpr int kAccFloats = kGroup * 32 * kLanes;
-  float* const state =
-      workspace + (static_cast<int64_t>(item) * splits + split) * SplitStateStride<kHeadDim, kGroup>();
+  float* const state = workspace + (static_cast<int64_t>(item) * splits + split) * SplitStateStride<kHeadDim, kGroup>();
 #pragma unroll
   for (int g = 0; g < kGroup; ++g) {
 #pragma unroll
@@ -576,10 +555,9 @@ struct AttentionShape {
 };
 
 template <typename T, typename CacheT, int kHeadDim, int kGroup>
-void LaunchAttentionGroup(const AttentionShape& shape, const void* q, const void* k_cache,
-                          const void* v_cache, const void* k_scales, const void* v_scales,
-                          const void* page_table, const void* seq_lens, void* out, void* workspace,
-                          cudaStream_t stream) {
+void LaunchAttentionGroup(const AttentionShape& shape, const void* q, const void* k_cache, const void* v_cache,
+                          const void* k_scales, const void* v_scales, const void* page_table, const void* seq_lens,
+                          void* out, void* workspace, cudaStream_t stream) {
   const bool fused = kGroup == shape.group;
   const int items_per_req = fused ? shape.kv_heads : shape.q_heads;
   const int q_stride = fused ? kGroup : 1;
@@ -588,44 +566,39 @@ void LaunchAttentionGroup(const AttentionShape& shape, const void* q, const void
   const int smem_bytes = kAttnWarps * PerWarpSmemBytes<CacheT, kHeadDim>();
   auto* kernel = &PagedDecodeAttentionKernel<T, CacheT, kHeadDim, kGroup>;
   if (smem_bytes > 48 * 1024) {
-    TVM_FFI_CHECK_CUDA_ERROR(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
   }
   const int blocks = (items_total + kAttnWarps - 1) / kAttnWarps;
   const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(shape.splits));
   kernel<<<grid, kAttnThreads, smem_bytes, stream>>>(
-      static_cast<const T*>(q), static_cast<const CacheT*>(k_cache),
-      static_cast<const CacheT*>(v_cache), static_cast<const float*>(k_scales),
-      static_cast<const float*>(v_scales), static_cast<const int32_t*>(page_table),
-      static_cast<const int32_t*>(seq_lens), static_cast<T*>(out),
-      static_cast<float*>(workspace), shape.kv_heads, shape.q_heads, shape.page_size,
-      shape.max_pages, shape.q_row_stride, items_total, items_per_req, q_stride, kv_stride,
-      shape.splits, shape.softmax_scale);
+      static_cast<const T*>(q), static_cast<const CacheT*>(k_cache), static_cast<const CacheT*>(v_cache),
+      static_cast<const float*>(k_scales), static_cast<const float*>(v_scales), static_cast<const int32_t*>(page_table),
+      static_cast<const int32_t*>(seq_lens), static_cast<T*>(out), static_cast<float*>(workspace), shape.kv_heads,
+      shape.q_heads, shape.page_size, shape.max_pages, shape.q_row_stride, items_total, items_per_req, q_stride,
+      kv_stride, shape.splits, shape.softmax_scale);
 
   if (shape.splits > 1) {
     CombineAttentionSplitsKernel<T, kHeadDim, kGroup>
-        <<<blocks, kAttnThreads, 0, stream>>>(static_cast<const float*>(workspace),
-                                              static_cast<T*>(out), shape.splits, items_total,
-                                              items_per_req, shape.q_heads, q_stride);
+        <<<blocks, kAttnThreads, 0, stream>>>(static_cast<const float*>(workspace), static_cast<T*>(out), shape.splits,
+                                              items_total, items_per_req, shape.q_heads, q_stride);
   }
 }
 
 template <typename T, typename CacheT>
-bool LaunchAttention(const AttentionShape& shape, const void* q, const void* k_cache,
-                     const void* v_cache, const void* k_scales, const void* v_scales,
-                     const void* page_table, const void* seq_lens, void* out, void* workspace,
-                     cudaStream_t stream) {
+bool LaunchAttention(const AttentionShape& shape, const void* q, const void* k_cache, const void* v_cache,
+                     const void* k_scales, const void* v_scales, const void* page_table, const void* seq_lens,
+                     void* out, void* workspace, cudaStream_t stream) {
   const int group = shape.group;
-#define MINIINFER_ATTN_GROUP(DIM)                                                                 \
-  if (group == 2) {                                                                               \
-    LaunchAttentionGroup<T, CacheT, DIM, 2>(shape, q, k_cache, v_cache, k_scales, v_scales,       \
-                                            page_table, seq_lens, out, workspace, stream);        \
-  } else if (group == 4) {                                                                        \
-    LaunchAttentionGroup<T, CacheT, DIM, 4>(shape, q, k_cache, v_cache, k_scales, v_scales,       \
-                                            page_table, seq_lens, out, workspace, stream);        \
-  } else {                                                                                        \
-    LaunchAttentionGroup<T, CacheT, DIM, 1>(shape, q, k_cache, v_cache, k_scales, v_scales,       \
-                                            page_table, seq_lens, out, workspace, stream);        \
+#define MINIINFER_ATTN_GROUP(DIM)                                                                                      \
+  if (group == 2) {                                                                                                    \
+    LaunchAttentionGroup<T, CacheT, DIM, 2>(shape, q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, \
+                                            workspace, stream);                                                        \
+  } else if (group == 4) {                                                                                             \
+    LaunchAttentionGroup<T, CacheT, DIM, 4>(shape, q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, \
+                                            workspace, stream);                                                        \
+  } else {                                                                                                             \
+    LaunchAttentionGroup<T, CacheT, DIM, 1>(shape, q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, \
+                                            workspace, stream);                                                        \
   }
   switch (shape.head_dim) {
     case 64:
@@ -693,16 +666,14 @@ struct ExtendPairState {
 //: Physical slot of the logical KV row `kv_pos` of the request's page table.
 //: `kv_pos` stays below the sequence length, so the reserved page 0 is never
 //: addressed.
-__device__ __forceinline__ int64_t ExtendSlotOf(const int32_t* __restrict__ pages, int kv_pos,
-                                                int page_size) {
+__device__ __forceinline__ int64_t ExtendSlotOf(const int32_t* __restrict__ pages, int kv_pos, int page_size) {
   const int page = kv_pos / page_size;
   return static_cast<int64_t>(__ldg(pages + page)) * page_size + (kv_pos - page * page_size);
 }
 
 //: Index of the request owning global query row `row`.  `qo_indptr` is
 //: non-decreasing, so the upper bound also skips empty requests.
-__device__ __forceinline__ int ExtendRequestOfRow(const int32_t* __restrict__ qo_indptr,
-                                                  int requests, int64_t row) {
+__device__ __forceinline__ int ExtendRequestOfRow(const int32_t* __restrict__ qo_indptr, int requests, int64_t row) {
   int lo = 0;  // invariant: qo_indptr[lo] <= row
   int hi = requests;
   while (lo + 1 < hi) {
@@ -720,13 +691,11 @@ __device__ __forceinline__ int ExtendRequestOfRow(const int32_t* __restrict__ qo
 //: diagonal tile: there each pair drops the KV rows past its own causal
 //: position, while fully-below tiles skip the comparison entirely.
 template <bool kMask, int kHeadDim>
-__device__ __forceinline__ void ExtendScanTile(ExtendPairState<kHeadDim>& state,
-                                               const int8_t* __restrict__ k_stage,
+__device__ __forceinline__ void ExtendScanTile(ExtendPairState<kHeadDim>& state, const int8_t* __restrict__ k_stage,
                                                const int8_t* __restrict__ v_stage,
                                                const float* __restrict__ k_scale_stage,
-                                               const float* __restrict__ v_scale_stage,
-                                               int rows_loaded, int t0, int lane,
-                                               float softmax_scale) {
+                                               const float* __restrict__ v_scale_stage, int rows_loaded, int t0,
+                                               int lane, float softmax_scale) {
   constexpr int kLanes = ExtendPairState<kHeadDim>::kLanes;
   constexpr int kSlots = ExtendPairState<kHeadDim>::kSlots;
 #pragma unroll 2
@@ -769,12 +738,11 @@ __device__ __forceinline__ void ExtendScanTile(ExtendPairState<kHeadDim>& state,
 
 template <typename T, int kHeadDim, int kGroup>
 __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
-    const T* __restrict__ q, const int8_t* __restrict__ k_cache,
-    const int8_t* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ qo_indptr,
-    const int32_t* __restrict__ page_table, const int32_t* __restrict__ seq_lens,
-    T* __restrict__ out, int total_q, int requests, int kv_heads, int q_heads, int group,
-    int page_size, int max_pages, int64_t q_row_stride, float softmax_scale) {
+    const T* __restrict__ q, const int8_t* __restrict__ k_cache, const int8_t* __restrict__ v_cache,
+    const float* __restrict__ k_scales, const float* __restrict__ v_scales, const int32_t* __restrict__ qo_indptr,
+    const int32_t* __restrict__ page_table, const int32_t* __restrict__ seq_lens, T* __restrict__ out, int total_q,
+    int requests, int kv_heads, int q_heads, int group, int page_size, int max_pages, int64_t q_row_stride,
+    float softmax_scale) {
   constexpr int kRows = kTileRows<int8_t, kHeadDim>;
   constexpr int kStagesCount = kStages;
   constexpr int kLanes = kLanesPerRow<kHeadDim>;
@@ -812,8 +780,7 @@ __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
     const int pos_last = seq_len - static_cast<int>(req_end - seg_end + 1);
     const int pairs = static_cast<int>(seg_end - row) * kGroup;
     const int num_tiles = (pos_last + kRows) / kRows;
-    const int32_t* const request_pages =
-        page_table + static_cast<int64_t>(request) * max_pages;
+    const int32_t* const request_pages = page_table + static_cast<int64_t>(request) * max_pages;
 
     ExtendPairState<kHeadDim> state;
     state.warp = warp;
@@ -832,8 +799,8 @@ __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
       if (pair < pairs) {
         const int row_in_run = pair / kGroup;
         const int head = q_head_base + (pair - row_in_run * kGroup);
-        const T* const q_src = q + (row + row_in_run) * q_row_stride +
-                               static_cast<int64_t>(head) * kHeadDim + lane * kLanes;
+        const T* const q_src =
+            q + (row + row_in_run) * q_row_stride + static_cast<int64_t>(head) * kHeadDim + lane * kLanes;
 #pragma unroll
         for (int i = 0; i < kLanes; ++i) {
           state.q[s][i] = ToFloat<T>::cvt(q_src[i]);
@@ -856,15 +823,13 @@ __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
         const int r = i / kVecs;
         const int chunk = i - r * kVecs;
         const int64_t slot = ExtendSlotOf(request_pages, t0 + r, page_size);
-        const int64_t row_bytes =
-            slot * cache_row_stride + static_cast<int64_t>(kv_head) * kHeadDim + chunk * 16;
+        const int64_t row_bytes = slot * cache_row_stride + static_cast<int64_t>(kv_head) * kHeadDim + chunk * 16;
         const int64_t dst = static_cast<int64_t>(r) * kHeadDim + chunk * 16;
         __pipeline_memcpy_async(k_stage + dst, k_cache + row_bytes, 16);
         __pipeline_memcpy_async(v_stage + dst, v_cache + row_bytes, 16);
       }
       for (int r = threadIdx.x; r < rows_loaded; r += kAttnThreads) {
-        const int64_t scale_index =
-            ExtendSlotOf(request_pages, t0 + r, page_size) * kv_heads + kv_head;
+        const int64_t scale_index = ExtendSlotOf(request_pages, t0 + r, page_size) * kv_heads + kv_head;
         __pipeline_memcpy_async(k_scale_tile + stage * kRows + r, k_scales + scale_index, 4);
         __pipeline_memcpy_async(v_scale_tile + stage * kRows + r, v_scales + scale_index, 4);
       }
@@ -890,18 +855,16 @@ __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
 
       const int t0 = tile * kRows;
       const int rows_loaded = min(kRows, pos_last + 1 - t0);
-      const int8_t* const k_stage =
-          k_tile + static_cast<int64_t>(stage) * kRows * kHeadDim;
-      const int8_t* const v_stage =
-          v_tile + static_cast<int64_t>(stage) * kRows * kHeadDim;
+      const int8_t* const k_stage = k_tile + static_cast<int64_t>(stage) * kRows * kHeadDim;
+      const int8_t* const v_stage = v_tile + static_cast<int64_t>(stage) * kRows * kHeadDim;
       const float* const k_scale_stage = k_scale_tile + static_cast<int64_t>(stage) * kRows;
       const float* const v_scale_stage = v_scale_tile + static_cast<int64_t>(stage) * kRows;
       if (t0 + rows_loaded - 1 <= pos_first) {
-        ExtendScanTile<false>(state, k_stage, v_stage, k_scale_stage, v_scale_stage,
-                              rows_loaded, t0, lane, softmax_scale);
+        ExtendScanTile<false>(state, k_stage, v_stage, k_scale_stage, v_scale_stage, rows_loaded, t0, lane,
+                              softmax_scale);
       } else {
-        ExtendScanTile<true>(state, k_stage, v_stage, k_scale_stage, v_scale_stage,
-                             rows_loaded, t0, lane, softmax_scale);
+        ExtendScanTile<true>(state, k_stage, v_stage, k_scale_stage, v_scale_stage, rows_loaded, t0, lane,
+                             softmax_scale);
       }
       __syncthreads();
     }
@@ -918,8 +881,8 @@ __global__ __launch_bounds__(kAttnThreads) void PagedExtendAttentionInt8Kernel(
       const int row_in_run = pair / kGroup;
       const int head = q_head_base + (pair - row_in_run * kGroup);
       const float inverse = state.row_sum[s] > 0.0f ? 1.0f / state.row_sum[s] : 0.0f;
-      T* const out_row = out + (row + row_in_run) * out_row_stride +
-                         static_cast<int64_t>(head) * kHeadDim + lane * kLanes;
+      T* const out_row =
+          out + (row + row_in_run) * out_row_stride + static_cast<int64_t>(head) * kHeadDim + lane * kLanes;
 #pragma unroll
       for (int i = 0; i < kLanes; ++i) {
         out_row[i] = FromFloat<T>::cvt(state.acc[s][i] * inverse);
@@ -943,10 +906,9 @@ struct AttentionExtendShape {
 };
 
 template <typename T, int kHeadDim, int kGroup>
-void LaunchExtendGroup(const AttentionExtendShape& shape, const void* q, const void* k_cache,
-                       const void* v_cache, const void* k_scales, const void* v_scales,
-                       const void* qo_indptr, const void* page_table, const void* seq_lens,
-                       void* out, cudaStream_t stream) {
+void LaunchExtendGroup(const AttentionExtendShape& shape, const void* q, const void* k_cache, const void* v_cache,
+                       const void* k_scales, const void* v_scales, const void* qo_indptr, const void* page_table,
+                       const void* seq_lens, void* out, cudaStream_t stream) {
   constexpr int kQRows = kAttnWarps * kExtendPairsPerWarp<kHeadDim> / kGroup;
   const bool fused = kGroup == shape.group;
   const int items = fused ? shape.kv_heads : shape.q_heads;
@@ -956,30 +918,28 @@ void LaunchExtendGroup(const AttentionExtendShape& shape, const void* q, const v
   }
   const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(items));
   PagedExtendAttentionInt8Kernel<T, kHeadDim, kGroup><<<grid, kAttnThreads, 0, stream>>>(
-      static_cast<const T*>(q), static_cast<const int8_t*>(k_cache),
-      static_cast<const int8_t*>(v_cache), static_cast<const float*>(k_scales),
-      static_cast<const float*>(v_scales), static_cast<const int32_t*>(qo_indptr),
-      static_cast<const int32_t*>(page_table), static_cast<const int32_t*>(seq_lens),
-      static_cast<T*>(out), shape.total_q, shape.requests, shape.kv_heads, shape.q_heads,
-      shape.group, shape.page_size, shape.max_pages, shape.q_row_stride, shape.softmax_scale);
+      static_cast<const T*>(q), static_cast<const int8_t*>(k_cache), static_cast<const int8_t*>(v_cache),
+      static_cast<const float*>(k_scales), static_cast<const float*>(v_scales), static_cast<const int32_t*>(qo_indptr),
+      static_cast<const int32_t*>(page_table), static_cast<const int32_t*>(seq_lens), static_cast<T*>(out),
+      shape.total_q, shape.requests, shape.kv_heads, shape.q_heads, shape.group, shape.page_size, shape.max_pages,
+      shape.q_row_stride, shape.softmax_scale);
 }
 
 template <typename T>
-bool LaunchExtendAttention(const AttentionExtendShape& shape, const void* q, const void* k_cache,
-                           const void* v_cache, const void* k_scales, const void* v_scales,
-                           const void* qo_indptr, const void* page_table, const void* seq_lens,
-                           void* out, cudaStream_t stream) {
+bool LaunchExtendAttention(const AttentionExtendShape& shape, const void* q, const void* k_cache, const void* v_cache,
+                           const void* k_scales, const void* v_scales, const void* qo_indptr, const void* page_table,
+                           const void* seq_lens, void* out, cudaStream_t stream) {
   const int group = shape.group;
-#define MINIINFER_EXTEND_GROUP(DIM)                                                                \
-  if (group == 2) {                                                                                \
-    LaunchExtendGroup<T, DIM, 2>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr,         \
-                                 page_table, seq_lens, out, stream);                               \
-  } else if (group == 4) {                                                                         \
-    LaunchExtendGroup<T, DIM, 4>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr,         \
-                                 page_table, seq_lens, out, stream);                               \
-  } else {                                                                                         \
-    LaunchExtendGroup<T, DIM, 1>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr,         \
-                                 page_table, seq_lens, out, stream);                               \
+#define MINIINFER_EXTEND_GROUP(DIM)                                                                                    \
+  if (group == 2) {                                                                                                    \
+    LaunchExtendGroup<T, DIM, 2>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr, page_table, seq_lens, out, \
+                                 stream);                                                                              \
+  } else if (group == 4) {                                                                                             \
+    LaunchExtendGroup<T, DIM, 4>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr, page_table, seq_lens, out, \
+                                 stream);                                                                              \
+  } else {                                                                                                             \
+    LaunchExtendGroup<T, DIM, 1>(shape, q, k_cache, v_cache, k_scales, v_scales, qo_indptr, page_table, seq_lens, out, \
+                                 stream);                                                                              \
   }
   switch (shape.head_dim) {
     case 64:
@@ -1002,13 +962,11 @@ bool LaunchExtendAttention(const AttentionExtendShape& shape, const void* q, con
 // Host entry points
 // ---------------------------------------------------------------------------
 
-void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales,
-                      ffi::TensorView v_cache, ffi::TensorView v_scales,
-                      ffi::TensorView indices, ffi::TensorView key, ffi::TensorView value) {
+void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales, ffi::TensorView v_cache,
+                      ffi::TensorView v_scales, ffi::TensorView indices, ffi::TensorView key, ffi::TensorView value) {
   const std::pair<ffi::TensorView, const char*> tensors[] = {
-      {k_cache, "k_cache"}, {k_scales, "k_scales"}, {v_cache, "v_cache"},
-      {v_scales, "v_scales"}, {indices, "indices"}, {key, "key"},
-      {value, "value"}};
+      {k_cache, "k_cache"}, {k_scales, "k_scales"}, {v_cache, "v_cache"}, {v_scales, "v_scales"},
+      {indices, "indices"}, {key, "key"},           {value, "value"}};
   for (const auto& [tensor, name] : tensors) {
     CheckCuda(tensor, name);
     CheckSameDevice(k_cache, tensor, "k_cache", name);
@@ -1027,37 +985,33 @@ void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales,
   CheckRowsContiguous(value, "value");
 
   const DLDataType key_dtype = key.dtype();
-  const bool supported = key_dtype.lanes == 1 && key_dtype.bits == 16 &&
-                         (key_dtype.code == kDLFloat || key_dtype.code == kDLBfloat);
+  const bool supported =
+      key_dtype.lanes == 1 && key_dtype.bits == 16 && (key_dtype.code == kDLFloat || key_dtype.code == kDLBfloat);
   TVM_FFI_CHECK(supported, TypeError) << "store_kv_cache_int8: key/value must be fp16 or bf16";
   TVM_FFI_CHECK(SameDType(key, value), TypeError) << "store_kv_cache_int8: key/value dtype mismatch";
   const DLDataType cache_dtype = k_cache.dtype();
-  TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1, TypeError)
       << "store_kv_cache_int8: k_cache/v_cache must be int8";
   const DLDataType scale_dtype = k_scales.dtype();
-  TVM_FFI_CHECK(scale_dtype.code == kDLFloat && scale_dtype.bits == 32 && scale_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(scale_dtype.code == kDLFloat && scale_dtype.bits == 32 && scale_dtype.lanes == 1, TypeError)
       << "store_kv_cache_int8: scales must be fp32";
   const DLDataType index_dtype = indices.dtype();
-  TVM_FFI_CHECK(index_dtype.code == kDLInt && index_dtype.lanes == 1 &&
-                    (index_dtype.bits == 32 || index_dtype.bits == 64),
-                TypeError)
+  TVM_FFI_CHECK(
+      index_dtype.code == kDLInt && index_dtype.lanes == 1 && (index_dtype.bits == 32 || index_dtype.bits == 64),
+      TypeError)
       << "store_kv_cache_int8: indices must be int32 or int64";
 
   const int64_t num_tokens = key.size(0);
   const int64_t heads = key.size(1);
   const int64_t head_dim = key.size(2);
-  TVM_FFI_CHECK(value.size(0) == num_tokens && value.size(1) == heads && value.size(2) == head_dim,
-                ValueError)
+  TVM_FFI_CHECK(value.size(0) == num_tokens && value.size(1) == heads && value.size(2) == head_dim, ValueError)
       << "store_kv_cache_int8: key and value must have the same shape";
   TVM_FFI_CHECK(indices.size(0) == num_tokens, ValueError)
       << "store_kv_cache_int8: indices must have one entry per token";
   TVM_FFI_CHECK(k_cache.ndim() == 3 && v_cache.ndim() == 3, ValueError)
       << "store_kv_cache_int8: caches must be [slots, kv_heads, head_dim]";
-  TVM_FFI_CHECK(k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == heads &&
-                    k_cache.size(2) == head_dim && v_cache.size(1) == heads &&
-                    v_cache.size(2) == head_dim,
+  TVM_FFI_CHECK(k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == heads && k_cache.size(2) == head_dim &&
+                    v_cache.size(1) == heads && v_cache.size(2) == head_dim,
                 ValueError)
       << "store_kv_cache_int8: cache shape must match key/value rows";
   TVM_FFI_CHECK(k_scales.ndim() == 2 && v_scales.ndim() == 2, ValueError)
@@ -1077,11 +1031,10 @@ void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales,
   TVM_FFI_CHECK(heads <= INT32_MAX && head_dim <= INT32_MAX, ValueError)
       << "store_kv_cache_int8: dimensions must fit in a 32-bit int";
 
-  const uintptr_t key_align = reinterpret_cast<uintptr_t>(ConstDataPtr(key)) |
-                              reinterpret_cast<uintptr_t>(ConstDataPtr(value));
-  const bool vectorized = key_dtype.bits == 16 && head_dim % kVecElems<__half> == 0 &&
-                          (key.stride(0) * 2) % 16 == 0 && (value.stride(0) * 2) % 16 == 0 &&
-                          (key_align & 0xF) == 0 &&
+  const uintptr_t key_align =
+      reinterpret_cast<uintptr_t>(ConstDataPtr(key)) | reinterpret_cast<uintptr_t>(ConstDataPtr(value));
+  const bool vectorized = key_dtype.bits == 16 && head_dim % kVecElems<__half> == 0 && (key.stride(0) * 2) % 16 == 0 &&
+                          (value.stride(0) * 2) % 16 == 0 && (key_align & 0xF) == 0 &&
                           (reinterpret_cast<uintptr_t>(DataPtr(k_cache)) & 0x7) == 0 &&
                           (reinterpret_cast<uintptr_t>(DataPtr(v_cache)) & 0x7) == 0;
 
@@ -1093,23 +1046,18 @@ void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales,
     const int threads = static_cast<int>(std::min<int64_t>(kWriteThreads, 32 * heads));
     if (key.dtype().code == kDLFloat) {
       StoreKVInt8Kernel<__half, IndexType><<<static_cast<unsigned>(num_tokens), threads, 0, stream>>>(
-          static_cast<const __half*>(ConstDataPtr(key)),
-          static_cast<const __half*>(ConstDataPtr(value)),
-          static_cast<const IndexType*>(ConstDataPtr(indices)),
-          static_cast<int8_t*>(DataPtr(k_cache)), static_cast<int8_t*>(DataPtr(v_cache)),
-          static_cast<float*>(DataPtr(k_scales)), static_cast<float*>(DataPtr(v_scales)),
-          static_cast<int>(heads), static_cast<int>(head_dim), key.stride(0), value.stride(0),
-          cache_row_stride, vectorized);
+          static_cast<const __half*>(ConstDataPtr(key)), static_cast<const __half*>(ConstDataPtr(value)),
+          static_cast<const IndexType*>(ConstDataPtr(indices)), static_cast<int8_t*>(DataPtr(k_cache)),
+          static_cast<int8_t*>(DataPtr(v_cache)), static_cast<float*>(DataPtr(k_scales)),
+          static_cast<float*>(DataPtr(v_scales)), static_cast<int>(heads), static_cast<int>(head_dim), key.stride(0),
+          value.stride(0), cache_row_stride, vectorized);
     } else {
-      StoreKVInt8Kernel<__nv_bfloat16, IndexType>
-          <<<static_cast<unsigned>(num_tokens), threads, 0, stream>>>(
-              static_cast<const __nv_bfloat16*>(ConstDataPtr(key)),
-              static_cast<const __nv_bfloat16*>(ConstDataPtr(value)),
-              static_cast<const IndexType*>(ConstDataPtr(indices)),
-              static_cast<int8_t*>(DataPtr(k_cache)), static_cast<int8_t*>(DataPtr(v_cache)),
-              static_cast<float*>(DataPtr(k_scales)), static_cast<float*>(DataPtr(v_scales)),
-              static_cast<int>(heads), static_cast<int>(head_dim), key.stride(0), value.stride(0),
-              cache_row_stride, vectorized);
+      StoreKVInt8Kernel<__nv_bfloat16, IndexType><<<static_cast<unsigned>(num_tokens), threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(ConstDataPtr(key)), static_cast<const __nv_bfloat16*>(ConstDataPtr(value)),
+          static_cast<const IndexType*>(ConstDataPtr(indices)), static_cast<int8_t*>(DataPtr(k_cache)),
+          static_cast<int8_t*>(DataPtr(v_cache)), static_cast<float*>(DataPtr(k_scales)),
+          static_cast<float*>(DataPtr(v_scales)), static_cast<int>(heads), static_cast<int>(head_dim), key.stride(0),
+          value.stride(0), cache_row_stride, vectorized);
     }
   };
   if (index_dtype.bits == 32) {
@@ -1121,14 +1069,12 @@ void StoreKVCacheInt8(ffi::TensorView k_cache, ffi::TensorView k_scales,
 }
 
 // Shared validation/dispatch for the paged decode attention.
-void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache,
-                       ffi::TensorView k_scales, ffi::TensorView v_scales,
-                       ffi::TensorView page_table, ffi::TensorView seq_lens, ffi::TensorView out,
-                       ffi::TensorView workspace, int64_t page_size, double softmax_scale,
+void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache, ffi::TensorView k_scales,
+                       ffi::TensorView v_scales, ffi::TensorView page_table, ffi::TensorView seq_lens,
+                       ffi::TensorView out, ffi::TensorView workspace, int64_t page_size, double softmax_scale,
                        int64_t splits, bool quantized) {
   const std::pair<ffi::TensorView, const char*> tensors[] = {
-      {k_cache, "k_cache"}, {v_cache, "v_cache"}, {page_table, "page_table"},
-      {seq_lens, "seq_lens"}, {out, "out"}};
+      {k_cache, "k_cache"}, {v_cache, "v_cache"}, {page_table, "page_table"}, {seq_lens, "seq_lens"}, {out, "out"}};
   for (const auto& [tensor, name] : tensors) {
     CheckCuda(tensor, name);
     CheckContiguous(tensor, name);
@@ -1152,40 +1098,34 @@ void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorVi
       << "attention_kv: q/out must be [requests, q_heads, head_dim]";
   TVM_FFI_CHECK(SameDType(q, out), TypeError) << "attention_kv: q and out must share a dtype";
   const DLDataType q_dtype = q.dtype();
-  TVM_FFI_CHECK(q_dtype.lanes == 1 && q_dtype.bits == 16 &&
-                    (q_dtype.code == kDLFloat || q_dtype.code == kDLBfloat),
+  TVM_FFI_CHECK(q_dtype.lanes == 1 && q_dtype.bits == 16 && (q_dtype.code == kDLFloat || q_dtype.code == kDLBfloat),
                 TypeError)
       << "attention_kv: q/out must be fp16 or bf16";
-  TVM_FFI_CHECK(out.size(0) == q.size(0) && out.size(1) == q.size(1) && out.size(2) == q.size(2),
-                ValueError)
+  TVM_FFI_CHECK(out.size(0) == q.size(0) && out.size(1) == q.size(1) && out.size(2) == q.size(2), ValueError)
       << "attention_kv: out must have the same shape as q";
   TVM_FFI_CHECK(k_cache.ndim() == 3 && v_cache.ndim() == 3, ValueError)
       << "attention_kv: caches must be [slots, kv_heads, head_dim]";
-  TVM_FFI_CHECK(k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == v_cache.size(1) &&
-                    k_cache.size(2) == v_cache.size(2),
-                ValueError)
+  TVM_FFI_CHECK(
+      k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == v_cache.size(1) && k_cache.size(2) == v_cache.size(2),
+      ValueError)
       << "attention_kv: k_cache and v_cache must have the same shape";
   const DLDataType cache_dtype = k_cache.dtype();
-  TVM_FFI_CHECK(SameDType(v_cache, k_cache), TypeError)
-      << "attention_kv: k_cache and v_cache must share a dtype";
+  TVM_FFI_CHECK(SameDType(v_cache, k_cache), TypeError) << "attention_kv: k_cache and v_cache must share a dtype";
   if (quantized) {
-    TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1,
-                  TypeError)
+    TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1, TypeError)
         << "attention_kv_int8: k_cache/v_cache must be int8";
     const DLDataType scale_dtype = k_scales.dtype();
-    TVM_FFI_CHECK(scale_dtype.code == kDLFloat && scale_dtype.bits == 32 &&
-                      scale_dtype.lanes == 1 && SameDType(v_scales, k_scales),
+    TVM_FFI_CHECK(scale_dtype.code == kDLFloat && scale_dtype.bits == 32 && scale_dtype.lanes == 1 &&
+                      SameDType(v_scales, k_scales),
                   TypeError)
         << "attention_kv_int8: scales must be fp32 and share a dtype";
   } else {
-    TVM_FFI_CHECK(SameDType(k_cache, q), TypeError)
-        << "attention_kv_f16: the cache must share the query dtype";
+    TVM_FFI_CHECK(SameDType(k_cache, q), TypeError) << "attention_kv_f16: the cache must share the query dtype";
   }
   TVM_FFI_CHECK(page_table.ndim() == 2 && page_table.size(0) == q.size(0), ValueError)
       << "attention_kv: page_table must be [requests, max_pages]";
   const DLDataType page_dtype = page_table.dtype();
-  TVM_FFI_CHECK(page_dtype.code == kDLInt && page_dtype.bits == 32 && page_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(page_dtype.code == kDLInt && page_dtype.bits == 32 && page_dtype.lanes == 1, TypeError)
       << "attention_kv: page_table must be int32";
   TVM_FFI_CHECK(seq_lens.ndim() == 1 && seq_lens.size(0) == q.size(0), ValueError)
       << "attention_kv: seq_lens must be [requests]";
@@ -1197,25 +1137,22 @@ void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorVi
   const int64_t q_heads = q.size(1);
   const int64_t head_dim = q.size(2);
   const int64_t kv_heads = k_cache.size(1);
-  TVM_FFI_CHECK(k_cache.size(2) == head_dim, ValueError)
-      << "attention_kv: cache head_dim must match the query";
+  TVM_FFI_CHECK(k_cache.size(2) == head_dim, ValueError) << "attention_kv: cache head_dim must match the query";
   TVM_FFI_CHECK(page_size > 0, ValueError) << "attention_kv: page_size must be positive";
   TVM_FFI_CHECK(requests > 0 && q_heads > 0 && kv_heads > 0, ValueError)
       << "attention_kv: empty request/head dimensions are not supported";
-  TVM_FFI_CHECK(q_heads % kv_heads == 0, ValueError)
-      << "attention_kv: q_heads must be a multiple of kv_heads";
+  TVM_FFI_CHECK(q_heads % kv_heads == 0, ValueError) << "attention_kv: q_heads must be a multiple of kv_heads";
   TVM_FFI_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256, ValueError)
       << "attention_kv: head_dim must be one of 64, 128, 256";
   if (quantized) {
-    TVM_FFI_CHECK(k_scales.ndim() == 2 && k_scales.size(0) == k_cache.size(0) &&
-                      k_scales.size(1) == kv_heads && v_scales.size(0) == k_cache.size(0) &&
-                      v_scales.size(1) == kv_heads,
+    TVM_FFI_CHECK(k_scales.ndim() == 2 && k_scales.size(0) == k_cache.size(0) && k_scales.size(1) == kv_heads &&
+                      v_scales.size(0) == k_cache.size(0) && v_scales.size(1) == kv_heads,
                   ValueError)
         << "attention_kv_int8: scales must be [slots, kv_heads]";
   }
-  TVM_FFI_CHECK(requests * q_heads <= INT32_MAX && k_cache.size(0) * kv_heads * head_dim <=
-                                                     static_cast<int64_t>(INT32_MAX) * 32,
-                ValueError)
+  TVM_FFI_CHECK(
+      requests * q_heads <= INT32_MAX && k_cache.size(0) * kv_heads * head_dim <= static_cast<int64_t>(INT32_MAX) * 32,
+      ValueError)
       << "attention_kv: shapes must fit in a 32-bit int";
 
   const int64_t group = q_heads / kv_heads;
@@ -1240,13 +1177,11 @@ void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorVi
     CheckContiguous(workspace, "workspace");
     CheckSameDevice(q, workspace, "q", "workspace");
     const DLDataType ws_dtype = workspace.dtype();
-    TVM_FFI_CHECK(ws_dtype.code == kDLFloat && ws_dtype.bits == 32 && ws_dtype.lanes == 1,
-                  TypeError)
+    TVM_FFI_CHECK(ws_dtype.code == kDLFloat && ws_dtype.bits == 32 && ws_dtype.lanes == 1, TypeError)
         << "attention_kv: workspace must be fp32";
     const int64_t state_stride = group * (32 * (head_dim / 32) + 2);
     TVM_FFI_CHECK(workspace.numel() >= items_total * effective_splits * state_stride, ValueError)
-        << "attention_kv: workspace needs " << items_total * effective_splits * state_stride
-        << " fp32 elements";
+        << "attention_kv: workspace needs " << items_total * effective_splits * state_stride << " fp32 elements";
   }
 
   AttentionShape shape;
@@ -1262,76 +1197,57 @@ void AttentionDispatch(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorVi
   shape.q_item_stride = 0;
   shape.kv_item_stride = 0;
   shape.splits = static_cast<int>(effective_splits);
-  shape.softmax_scale =
-      softmax_scale > 0.0 ? static_cast<float>(softmax_scale)
-                          : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+  shape.softmax_scale = softmax_scale > 0.0 ? static_cast<float>(softmax_scale)
+                                            : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
 
   void* const workspace_ptr = effective_splits > 1 ? DataPtr(workspace) : nullptr;
   const ffi::CUDADeviceGuard guard(q.device().device_id);
   const cudaStream_t stream = GetCudaStream(q);
   const bool launched =
       q.dtype().code == kDLFloat
-          ? (quantized ? LaunchAttention<__half, int8_t>(shape, ConstDataPtr(q),
-                                                         ConstDataPtr(k_cache),
-                                                         ConstDataPtr(v_cache),
-                                                         ConstDataPtr(k_scales),
-                                                         ConstDataPtr(v_scales),
-                                                         ConstDataPtr(page_table),
-                                                         ConstDataPtr(seq_lens), DataPtr(out),
-                                                         workspace_ptr, stream)
-                       : LaunchAttention<__half, __half>(shape, ConstDataPtr(q),
-                                                         ConstDataPtr(k_cache),
-                                                         ConstDataPtr(v_cache), nullptr, nullptr,
-                                                         ConstDataPtr(page_table),
-                                                         ConstDataPtr(seq_lens), DataPtr(out),
-                                                         workspace_ptr, stream))
+          ? (quantized ? LaunchAttention<__half, int8_t>(shape, ConstDataPtr(q), ConstDataPtr(k_cache),
+                                                         ConstDataPtr(v_cache), ConstDataPtr(k_scales),
+                                                         ConstDataPtr(v_scales), ConstDataPtr(page_table),
+                                                         ConstDataPtr(seq_lens), DataPtr(out), workspace_ptr, stream)
+                       : LaunchAttention<__half, __half>(
+                             shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache), nullptr, nullptr,
+                             ConstDataPtr(page_table), ConstDataPtr(seq_lens), DataPtr(out), workspace_ptr, stream))
           : (quantized ? LaunchAttention<__nv_bfloat16, int8_t>(
                              shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache),
-                             ConstDataPtr(k_scales), ConstDataPtr(v_scales),
-                             ConstDataPtr(page_table), ConstDataPtr(seq_lens), DataPtr(out),
-                             workspace_ptr, stream)
+                             ConstDataPtr(k_scales), ConstDataPtr(v_scales), ConstDataPtr(page_table),
+                             ConstDataPtr(seq_lens), DataPtr(out), workspace_ptr, stream)
                        : LaunchAttention<__nv_bfloat16, __nv_bfloat16>(
-                             shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache),
-                             nullptr, nullptr, ConstDataPtr(page_table), ConstDataPtr(seq_lens),
-                             DataPtr(out), workspace_ptr, stream));
+                             shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache), nullptr, nullptr,
+                             ConstDataPtr(page_table), ConstDataPtr(seq_lens), DataPtr(out), workspace_ptr, stream));
   TVM_FFI_CHECK(launched, ValueError) << "attention_kv: unsupported head_dim";
   TVM_FFI_CHECK_CUDA_ERROR(cudaPeekAtLastError());
 }
 
-void AttentionKVInt8(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache,
-                     ffi::TensorView k_scales, ffi::TensorView v_scales,
-                     ffi::TensorView page_table, ffi::TensorView seq_lens, ffi::TensorView out,
-                     ffi::TensorView workspace, int64_t page_size, double softmax_scale,
+void AttentionKVInt8(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache, ffi::TensorView k_scales,
+                     ffi::TensorView v_scales, ffi::TensorView page_table, ffi::TensorView seq_lens,
+                     ffi::TensorView out, ffi::TensorView workspace, int64_t page_size, double softmax_scale,
                      int64_t splits) {
-  AttentionDispatch(q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, workspace,
-                    page_size, softmax_scale, splits, /*quantized=*/true);
+  AttentionDispatch(q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, workspace, page_size,
+                    softmax_scale, splits, /*quantized=*/true);
 }
 
-void AttentionKVF16(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache,
-                    ffi::TensorView page_table, ffi::TensorView seq_lens, ffi::TensorView out,
-                    ffi::TensorView workspace, int64_t page_size, double softmax_scale,
-                    int64_t splits) {
+void AttentionKVF16(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache, ffi::TensorView page_table,
+                    ffi::TensorView seq_lens, ffi::TensorView out, ffi::TensorView workspace, int64_t page_size,
+                    double softmax_scale, int64_t splits) {
   // The fp16/bf16 control kernel has no scale planes; the cache views stand in
   // for the (unused) scale arguments.
-  AttentionDispatch(q, k_cache, v_cache, k_cache, v_cache, page_table, seq_lens, out, workspace,
-                    page_size, softmax_scale, splits, /*quantized=*/false);
+  AttentionDispatch(q, k_cache, v_cache, k_cache, v_cache, page_table, seq_lens, out, workspace, page_size,
+                    softmax_scale, splits, /*quantized=*/false);
 }
 
 // Validation and dispatch for the paged causal extend attention.
 void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::TensorView v_cache,
-                           ffi::TensorView k_scales, ffi::TensorView v_scales,
-                           ffi::TensorView qo_indptr, ffi::TensorView page_table,
-                           ffi::TensorView seq_lens, ffi::TensorView out, int64_t page_size,
+                           ffi::TensorView k_scales, ffi::TensorView v_scales, ffi::TensorView qo_indptr,
+                           ffi::TensorView page_table, ffi::TensorView seq_lens, ffi::TensorView out, int64_t page_size,
                            double softmax_scale) {
   const std::pair<ffi::TensorView, const char*> tensors[] = {
-      {k_cache, "k_cache"},
-      {v_cache, "v_cache"},
-      {k_scales, "k_scales"},
-      {v_scales, "v_scales"},
-      {qo_indptr, "qo_indptr"},
-      {page_table, "page_table"},
-      {seq_lens, "seq_lens"},
-      {out, "out"}};
+      {k_cache, "k_cache"},     {v_cache, "v_cache"},       {k_scales, "k_scales"}, {v_scales, "v_scales"},
+      {qo_indptr, "qo_indptr"}, {page_table, "page_table"}, {seq_lens, "seq_lens"}, {out, "out"}};
   for (const auto& [tensor, name] : tensors) {
     CheckCuda(tensor, name);
     CheckContiguous(tensor, name);
@@ -1345,50 +1261,43 @@ void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::Tens
 
   TVM_FFI_CHECK(q.ndim() == 3 && out.ndim() == 3, ValueError)
       << "attention_kv_int8_extend: q/out must be [total_q, q_heads, head_dim]";
-  TVM_FFI_CHECK(SameDType(q, out), TypeError)
-      << "attention_kv_int8_extend: q and out must share a dtype";
+  TVM_FFI_CHECK(SameDType(q, out), TypeError) << "attention_kv_int8_extend: q and out must share a dtype";
   const DLDataType q_dtype = q.dtype();
-  TVM_FFI_CHECK(q_dtype.lanes == 1 && q_dtype.bits == 16 &&
-                    (q_dtype.code == kDLFloat || q_dtype.code == kDLBfloat),
+  TVM_FFI_CHECK(q_dtype.lanes == 1 && q_dtype.bits == 16 && (q_dtype.code == kDLFloat || q_dtype.code == kDLBfloat),
                 TypeError)
       << "attention_kv_int8_extend: q/out must be fp16 or bf16";
-  TVM_FFI_CHECK(out.size(0) == q.size(0) && out.size(1) == q.size(1) && out.size(2) == q.size(2),
-                ValueError)
+  TVM_FFI_CHECK(out.size(0) == q.size(0) && out.size(1) == q.size(1) && out.size(2) == q.size(2), ValueError)
       << "attention_kv_int8_extend: out must have the same shape as q";
   TVM_FFI_CHECK(k_cache.ndim() == 3 && v_cache.ndim() == 3, ValueError)
       << "attention_kv_int8_extend: caches must be [slots, kv_heads, head_dim]";
-  TVM_FFI_CHECK(k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == v_cache.size(1) &&
-                    k_cache.size(2) == v_cache.size(2),
-                ValueError)
+  TVM_FFI_CHECK(
+      k_cache.size(0) == v_cache.size(0) && k_cache.size(1) == v_cache.size(1) && k_cache.size(2) == v_cache.size(2),
+      ValueError)
       << "attention_kv_int8_extend: k_cache and v_cache must have the same shape";
   const DLDataType cache_dtype = k_cache.dtype();
   TVM_FFI_CHECK(SameDType(v_cache, k_cache), TypeError)
       << "attention_kv_int8_extend: k_cache and v_cache must share a dtype";
-  TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(cache_dtype.code == kDLInt && cache_dtype.bits == 8 && cache_dtype.lanes == 1, TypeError)
       << "attention_kv_int8_extend: k_cache/v_cache must be int8";
   const DLDataType scale_dtype = k_scales.dtype();
-  TVM_FFI_CHECK(scale_dtype.code == kDLFloat && scale_dtype.bits == 32 &&
-                    scale_dtype.lanes == 1 && SameDType(v_scales, k_scales),
-                TypeError)
+  TVM_FFI_CHECK(
+      scale_dtype.code == kDLFloat && scale_dtype.bits == 32 && scale_dtype.lanes == 1 && SameDType(v_scales, k_scales),
+      TypeError)
       << "attention_kv_int8_extend: scales must be fp32 and share a dtype";
   TVM_FFI_CHECK(page_table.ndim() == 2, ValueError)
       << "attention_kv_int8_extend: page_table must be [requests, max_pages]";
   const DLDataType page_dtype = page_table.dtype();
-  TVM_FFI_CHECK(page_dtype.code == kDLInt && page_dtype.bits == 32 && page_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(page_dtype.code == kDLInt && page_dtype.bits == 32 && page_dtype.lanes == 1, TypeError)
       << "attention_kv_int8_extend: page_table must be int32";
   TVM_FFI_CHECK(seq_lens.ndim() == 1 && seq_lens.size(0) == page_table.size(0), ValueError)
       << "attention_kv_int8_extend: seq_lens must be [requests]";
   const DLDataType len_dtype = seq_lens.dtype();
-  TVM_FFI_CHECK(len_dtype.code == kDLInt && len_dtype.bits == 32 && len_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(len_dtype.code == kDLInt && len_dtype.bits == 32 && len_dtype.lanes == 1, TypeError)
       << "attention_kv_int8_extend: seq_lens must be int32";
   const DLDataType ptr_dtype = qo_indptr.dtype();
   TVM_FFI_CHECK(qo_indptr.ndim() == 1 && qo_indptr.size(0) == page_table.size(0) + 1, ValueError)
       << "attention_kv_int8_extend: qo_indptr must be [requests + 1]";
-  TVM_FFI_CHECK(ptr_dtype.code == kDLInt && ptr_dtype.bits == 32 && ptr_dtype.lanes == 1,
-                TypeError)
+  TVM_FFI_CHECK(ptr_dtype.code == kDLInt && ptr_dtype.bits == 32 && ptr_dtype.lanes == 1, TypeError)
       << "attention_kv_int8_extend: qo_indptr must be int32";
 
   const int64_t requests = page_table.size(0);
@@ -1398,8 +1307,7 @@ void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::Tens
   const int64_t kv_heads = k_cache.size(1);
   TVM_FFI_CHECK(k_cache.size(2) == head_dim, ValueError)
       << "attention_kv_int8_extend: cache head_dim must match the query";
-  TVM_FFI_CHECK(page_size > 0, ValueError)
-      << "attention_kv_int8_extend: page_size must be positive";
+  TVM_FFI_CHECK(page_size > 0, ValueError) << "attention_kv_int8_extend: page_size must be positive";
   TVM_FFI_CHECK(page_table.size(1) > 0, ValueError)
       << "attention_kv_int8_extend: page_table needs at least one page per request";
   TVM_FFI_CHECK(q_heads > 0 && kv_heads > 0, ValueError)
@@ -1408,9 +1316,8 @@ void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::Tens
       << "attention_kv_int8_extend: q_heads must be a multiple of kv_heads";
   TVM_FFI_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256, ValueError)
       << "attention_kv_int8_extend: head_dim must be one of 64, 128, 256";
-  TVM_FFI_CHECK(k_scales.ndim() == 2 && k_scales.size(0) == k_cache.size(0) &&
-                    k_scales.size(1) == kv_heads && v_scales.size(0) == k_cache.size(0) &&
-                    v_scales.size(1) == kv_heads,
+  TVM_FFI_CHECK(k_scales.ndim() == 2 && k_scales.size(0) == k_cache.size(0) && k_scales.size(1) == kv_heads &&
+                    v_scales.size(0) == k_cache.size(0) && v_scales.size(1) == kv_heads,
                 ValueError)
       << "attention_kv_int8_extend: scales must be [slots, kv_heads]";
   TVM_FFI_CHECK(requests >= 0 && q_heads <= 65535 && total_q <= INT32_MAX, ValueError)
@@ -1418,14 +1325,13 @@ void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::Tens
   TVM_FFI_CHECK(requests > 0 || total_q == 0, ValueError)
       << "attention_kv_int8_extend: a non-empty query batch needs at least one request";
   // The pipeline moves 16-byte cache rows and 4-byte scales through cp.async.
-  const uintptr_t cache_align = reinterpret_cast<uintptr_t>(ConstDataPtr(k_cache)) |
-                                reinterpret_cast<uintptr_t>(ConstDataPtr(v_cache));
+  const uintptr_t cache_align =
+      reinterpret_cast<uintptr_t>(ConstDataPtr(k_cache)) | reinterpret_cast<uintptr_t>(ConstDataPtr(v_cache));
   TVM_FFI_CHECK((cache_align & 0xF) == 0, ValueError)
       << "attention_kv_int8_extend: the int8 caches must be 16-byte aligned";
-  const uintptr_t scale_align = reinterpret_cast<uintptr_t>(ConstDataPtr(k_scales)) |
-                                reinterpret_cast<uintptr_t>(ConstDataPtr(v_scales));
-  TVM_FFI_CHECK((scale_align & 0x3) == 0, ValueError)
-      << "attention_kv_int8_extend: the scales must be 4-byte aligned";
+  const uintptr_t scale_align =
+      reinterpret_cast<uintptr_t>(ConstDataPtr(k_scales)) | reinterpret_cast<uintptr_t>(ConstDataPtr(v_scales));
+  TVM_FFI_CHECK((scale_align & 0x3) == 0, ValueError) << "attention_kv_int8_extend: the scales must be 4-byte aligned";
   if (total_q == 0) {
     return;
   }
@@ -1440,23 +1346,20 @@ void AttentionKVInt8Extend(ffi::TensorView q, ffi::TensorView k_cache, ffi::Tens
   shape.page_size = static_cast<int>(page_size);
   shape.max_pages = static_cast<int>(page_table.size(1));
   shape.q_row_stride = static_cast<int64_t>(q.stride(0));
-  shape.softmax_scale =
-      softmax_scale > 0.0 ? static_cast<float>(softmax_scale)
-                          : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+  shape.softmax_scale = softmax_scale > 0.0 ? static_cast<float>(softmax_scale)
+                                            : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
 
   const ffi::CUDADeviceGuard guard(q.device().device_id);
   const cudaStream_t stream = GetCudaStream(q);
   const bool launched =
       q.dtype().code == kDLFloat
-          ? LaunchExtendAttention<__half>(shape, ConstDataPtr(q), ConstDataPtr(k_cache),
-                                          ConstDataPtr(v_cache), ConstDataPtr(k_scales),
-                                          ConstDataPtr(v_scales), ConstDataPtr(qo_indptr),
-                                          ConstDataPtr(page_table), ConstDataPtr(seq_lens),
-                                          DataPtr(out), stream)
-          : LaunchExtendAttention<__nv_bfloat16>(
-                shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache),
-                ConstDataPtr(k_scales), ConstDataPtr(v_scales), ConstDataPtr(qo_indptr),
-                ConstDataPtr(page_table), ConstDataPtr(seq_lens), DataPtr(out), stream);
+          ? LaunchExtendAttention<__half>(shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache),
+                                          ConstDataPtr(k_scales), ConstDataPtr(v_scales), ConstDataPtr(qo_indptr),
+                                          ConstDataPtr(page_table), ConstDataPtr(seq_lens), DataPtr(out), stream)
+          : LaunchExtendAttention<__nv_bfloat16>(shape, ConstDataPtr(q), ConstDataPtr(k_cache), ConstDataPtr(v_cache),
+                                                 ConstDataPtr(k_scales), ConstDataPtr(v_scales),
+                                                 ConstDataPtr(qo_indptr), ConstDataPtr(page_table),
+                                                 ConstDataPtr(seq_lens), DataPtr(out), stream);
   TVM_FFI_CHECK(launched, ValueError) << "attention_kv_int8_extend: unsupported head_dim";
   TVM_FFI_CHECK_CUDA_ERROR(cudaPeekAtLastError());
 }

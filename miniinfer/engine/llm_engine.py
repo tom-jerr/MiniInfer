@@ -10,40 +10,41 @@ Usage:
 """
 
 import atexit
-import threading
 import gc
 import os
-import time
-from miniinfer.utils import get_logger
 import queue
+import threading
+import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Mapping, Optional
+
+import torch
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
-import torch
 
-from miniinfer.kvcache.kv_cache_manager import KVCacheManager
-from miniinfer.layers.linear import clear_quant_weight_cache
-from miniinfer.config.engine.config import EngineConfig, resolve_kv_cache_dtype
 from miniinfer.config.engine.capabilities import (
   environment_flag,
   resolve_execution,
   validate_engine_options,
   validate_runtime,
 )
+from miniinfer.config.engine.config import EngineConfig, resolve_kv_cache_dtype
+from miniinfer.kvcache.kv_cache_manager import KVCacheManager
 from miniinfer.kvcache.prefetch import PrefetchCostModel
+from miniinfer.layers.linear import clear_quant_weight_cache
+from miniinfer.scheduler.scheduler_batch import (
+  ForwardBatch,
+  Req,
+)
+from miniinfer.utils import get_logger
 from miniinfer.utils.memory_utils import calc_max_total_tokens
 from miniinfer.utils.profiler_utils import profile_methods, stage
-from .model_runner import ModelRunner
-from .incremental_batch_tokenizer import IncrementalBatchTokenizer
-from miniinfer.scheduler.scheduler_batch import (
-  Req,
-  ForwardBatch,
-)
 
-from ..utils.sampling_params import SamplingParams
 from ..utils.request_validation import validate_request
+from ..utils.sampling_params import SamplingParams
 from .detokenizer import IncrementalDecoder
+from .incremental_batch_tokenizer import IncrementalBatchTokenizer
+from .model_runner import ModelRunner
 
 logger = get_logger(__name__)
 
@@ -128,6 +129,7 @@ class LLMEngine:
     policy_file = os.environ.get("MINIINFER_MAINTENANCE_POLICY")
     if self._maintenance_policy is None and policy_file:
       import json
+
       with open(policy_file) as file:
         self._maintenance_policy = json.load(file)
 
@@ -147,6 +149,7 @@ class LLMEngine:
     )
     # Validate the C++20 control-plane extension before loading model weights.
     from .cpp_control_plane import load_native  # noqa: F401
+
     load_native()
     self.execution_backend = "cpp"
     self._init_single_process_mode()
@@ -218,8 +221,10 @@ class LLMEngine:
         ratio = snapshot_keep + 2
       wanted = max(ratio * max(int(getattr(config, "max_num_seqs", 1) or 1), 1), 1)
     cap_mb = float(os.environ.get("MINIINFER_HYBRID_STATE_MAX_MB", "0") or 0)
-    budget = int(cap_mb * 1024 * 1024) if cap_mb > 0 else (
-      int(available_bytes * 0.25) if available_bytes else 0
+    budget = (
+      int(cap_mb * 1024 * 1024)
+      if cap_mb > 0
+      else (int(available_bytes * 0.25) if available_bytes else 0)
     )
     if budget > 0 and slot_bytes > 0:
       wanted = min(wanted, max(budget // slot_bytes, 1))
@@ -243,7 +248,8 @@ class LLMEngine:
     from miniinfer.utils.memory_utils import get_available_gpu_memory
 
     slots = self.plan_state_slots(
-      self.config, spec,
+      self.config,
+      spec,
       available_bytes=int(
         get_available_gpu_memory(gpu_memory_utilization=self.config.gpu_memory_utilization)
       ),
@@ -252,7 +258,10 @@ class LLMEngine:
     # 性能持平、正确性对齐（见 docs/统一池_前缀复用NaN_定位与修复.md，e2e 6/6）。
     # 需要退回两个独立池时显式置 0。
     unified = os.environ.get("MINIINFER_UNIFIED_POOL", "1").strip().lower() in (
-      "1", "true", "on", "yes",
+      "1",
+      "true",
+      "on",
+      "yes",
     )
     pool = None
     if unified:
@@ -288,6 +297,7 @@ class LLMEngine:
     `within` 是**相对该槽起点**的偏移。槽地址 = total - (slot+1)*slot_bytes，与"当前用了
     多少个槽"无关：在边界侧回收槽时其余槽不搬家、视图不用重切、CUDA Graph 地址不失效。
     """
+
     def itemsize(dtype):
       return torch.tensor([], dtype=dtype).element_size()
 
@@ -311,15 +321,33 @@ class LLMEngine:
       # + off` and alias slot 0's bytes (all slots would share one state).
       off = 0
       for _layer in range(spec.num_layers):
-        cut(slot, off, rec_elems * rec_itemsize, rec_dtype,
-            (spec.num_value_heads, spec.key_head_dim, spec.value_head_dim), "recurrent")
+        cut(
+          slot,
+          off,
+          rec_elems * rec_itemsize,
+          rec_dtype,
+          (spec.num_value_heads, spec.key_head_dim, spec.value_head_dim),
+          "recurrent",
+        )
         off += rec_elems * rec_itemsize
         if want_scale:
-          cut(slot, off, scale_elems * scale_itemsize, rec_dtype,
-              (spec.num_value_heads, spec.key_head_dim, 1), "recurrent_scale")
+          cut(
+            slot,
+            off,
+            scale_elems * scale_itemsize,
+            rec_dtype,
+            (spec.num_value_heads, spec.key_head_dim, 1),
+            "recurrent_scale",
+          )
           off += scale_elems * scale_itemsize
-        cut(slot, off, conv_elems * conv_itemsize, conv_dtype,
-            (spec.conv_dim, spec.conv_kernel), "conv")
+        cut(
+          slot,
+          off,
+          conv_elems * conv_itemsize,
+          conv_dtype,
+          (spec.conv_dim, spec.conv_kernel),
+          "conv",
+        )
         off += conv_elems * conv_itemsize
       slot_bytes = off
     return views, slot_bytes
@@ -328,8 +356,7 @@ class LLMEngine:
     """Usable tokens inside complete physical pages, excluding page zero."""
     page = self.kv_cache_mgr.page_size if hasattr(self, "kv_cache_mgr") else self.config.page_size
     bpt = self._unified_bytes_per_token
-    return max(min((boundary // (bpt * page) - 1) * page,
-                   self._unified_kv_span_tokens), 0)
+    return max(min((boundary // (bpt * page) - 1) * page, self._unified_kv_span_tokens), 0)
 
   def _unified_reclaim_kv(self, need_tokens: int) -> int:
     """Release unreferenced boundary slots; count complete pages only."""
@@ -409,7 +436,10 @@ class LLMEngine:
       and (state_pool.num_slots - 1 - free_boundary) not in live
     ):
       free_boundary += 1
-    return self._unified_capacity_at(pool.state_start + free_boundary * slot_bytes) - self._unified_kv_tokens
+    return (
+      self._unified_capacity_at(pool.state_start + free_boundary * slot_bytes)
+      - self._unified_kv_tokens
+    )
 
   def _init_unified_hybrid_pool(self, model, spec, slots: int):
     """统一池：一条 `uint8` 缓冲区同时承载 Full KV 与 GDN 状态（SGLang UnifiedKVPool 口径）。
@@ -443,7 +473,9 @@ class LLMEngine:
       # 现申请（大块 conv-join cat、int8 GEMM 输出），实测 conv-join 的 cat 有效带宽从
       # 56 GB/s 掉到 1.7 GB/s、W8A8 慢 8.8×（见 docs §8.4）——原来独立池"没有这个问题"
       # 只是因为那 20% 余量刚好够，不是统一池本身的性质。
-      reserve = max(min(float(os.environ.get("MINIINFER_UNIFIED_RESERVED_RATIO", "0.20")), 0.9), 0.0)
+      reserve = max(
+        min(float(os.environ.get("MINIINFER_UNIFIED_RESERVED_RATIO", "0.20")), 0.9), 0.0
+      )
       available = int(available * (1.0 - reserve))
       # 缓冲区尺寸必须对齐：状态区起点是 `total - state_bytes`，total 不对齐会让 fp32
       # 状态视图的 storage_offset 不是 4 的倍数（torch 直接报 storage_offset must be
@@ -457,7 +489,10 @@ class LLMEngine:
       if available < min_need:
         logger.info(
           "UnifiedKVPool: 预算 %.2fGB(留白 %.0f%%) < 最小需求 %.2fGB(kv_min %.2fGB + 1 槽)，跳过统一池",
-          available / 1024**3, reserve * 100, min_need / 1024**3, kv_min_mb / 1024,
+          available / 1024**3,
+          reserve * 100,
+          min_need / 1024**3,
+          kv_min_mb / 1024,
         )
         return None
       kv_bytes, state_bytes = plan_unified_split(
@@ -467,9 +502,7 @@ class LLMEngine:
         state_slots_wanted=slots,
       )
       state_slots = max(state_bytes // slot_bytes, 1)
-      kv_dtype = resolve_kv_cache_dtype(
-        getattr(config, "kv_cache_dtype", "auto"), config.dtype
-      )
+      kv_dtype = resolve_kv_cache_dtype(getattr(config, "kv_cache_dtype", "auto"), config.dtype)
       if kv_dtype == torch.int8:
         # int8 KV 还要一张 fp32 的 per-(slot, head) scale 平面，统一池的 KV 视图没有它；
         # 回落两个独立池（KV 独立分配 + 独立的状态槽池）。
@@ -478,9 +511,7 @@ class LLMEngine:
         return None
       text = config.text_hf_config
       heads = int(text.num_key_value_heads)
-      head_dim = int(
-        getattr(text, "head_dim", text.hidden_size // text.num_attention_heads)
-      )
+      head_dim = int(getattr(text, "head_dim", text.hidden_size // text.num_attention_heads))
       kv_layers = int(self._kv_num_layers())
       page = int(config.page_size)
       per_row_bytes = heads * head_dim * torch.tensor([], dtype=kv_dtype).element_size()
@@ -544,13 +575,21 @@ class LLMEngine:
       # 容量受**当前边界**约束（超分的跨度只是"将来可以用"），上限是视图能覆盖的行数
       self._unified_kv_span_tokens = max(kv_row - page, 1)
       self._unified_kv_tokens = max(
-        min((buffer.state_start // (bytes_per_token * page) - 1) * page, self._unified_kv_span_tokens), 1
+        min(
+          (buffer.state_start // (bytes_per_token * page) - 1) * page, self._unified_kv_span_tokens
+        ),
+        1,
       )
       logger.info(
         "UnifiedKVPool: total=%.2fGB -> KV span %.2fGB(kv_min %.2fGB, 初始容量 %d tok) + "
         "state %.2fGB(%d 槽 x %.1fMB)",
-        available / 1024**3, buffer.kv_span_bytes / 1024**3, kv_min_mb / 1024,
-        self._unified_kv_tokens, state_bytes / 1024**3, state_slots, slot_bytes / 1024**2,
+        available / 1024**3,
+        buffer.kv_span_bytes / 1024**3,
+        kv_min_mb / 1024,
+        self._unified_kv_tokens,
+        state_bytes / 1024**3,
+        state_slots,
+        slot_bytes / 1024**2,
       )
       return pool
     except Exception as error:  # noqa: BLE001 - 纯容量优化，失败回落独立池
@@ -695,7 +734,8 @@ class LLMEngine:
         # req_pool / 状态池边界，直接 device-side assert（实测）
         logger.warning(
           "cuda_graph_max_bs=%d 大于 max_num_seqs=%d，已钳制到后者",
-          cuda_graph_max_bs, self.config.max_num_seqs,
+          cuda_graph_max_bs,
+          self.config.max_num_seqs,
         )
         cuda_graph_max_bs = self.config.max_num_seqs
       with stage("stage::LLMEngine.init.cuda_graph"):
@@ -708,18 +748,25 @@ class LLMEngine:
 
     # Sole production control plane: C++20 miniinfer_scheduler.
     from .cpp_control_plane import CppControlPlane
+
     unified = getattr(self, "_unified_pool", None)
     self.capability = validate_runtime(
-      self.capability, self.model_runner, self.kv_cache_mgr.storage,
+      self.capability,
+      self.model_runner,
+      self.kv_cache_mgr.storage,
       unified=unified is not None,
     )
     for notice in self.capability.notices:
       logger.warning("execution capability: %s", notice)
     logger.info(
       "Execution capability: family=%s attention=%s kv=%s layout=%s requested_graph=%s actual_graph=%s unified=%s",
-      self.capability.model_family, self.capability.attention.name, self.capability.kv_dtype,
-      self.capability.kv_layout, self.capability.graph_strategy,
-      self.capability.actual_graph_strategy, self.capability.actual_unified_pool,
+      self.capability.model_family,
+      self.capability.attention.name,
+      self.capability.kv_dtype,
+      self.capability.kv_layout,
+      self.capability.graph_strategy,
+      self.capability.actual_graph_strategy,
+      self.capability.actual_unified_pool,
     )
     total_pages = self.max_total_tokens // config.page_size
     self.control_plane = CppControlPlane(
@@ -729,6 +776,7 @@ class LLMEngine:
       num_pages=total_pages,
       page_size=config.page_size,
       enable_prefix_cache=config.enable_prefix_cache,
+      overlap_depth=config.overlap_depth if config.enable_overlap else 0,
       vocab_mask_fn=self._build_vocab_mask if self.vocab_mask_fn is not None else None,
     )
     self._host_tier = None
@@ -738,13 +786,14 @@ class LLMEngine:
     self._closing = False
     self._started = True
 
-  @staticmethod
-  def host_tier_requested(environment: Mapping[str, str] | None = None) -> bool:
-    """Whether this process asks for the pinned host L2 (`MINIINFER_TIER_KV`)."""
-    from miniinfer.config.engine.capabilities import environment_flag
+  # @staticmethod
+  # def host_tier_requested(environment: Mapping[str, str] | None = None) -> bool:
+  #   """Whether this process asks for the pinned host L2 (`MINIINFER_TIER_KV`)."""
+  #   from miniinfer.config.engine.capabilities import environment_flag
 
-    return environment_flag(environment if environment is not None else os.environ,
-                            'MINIINFER_TIER_KV', False)
+  #   return environment_flag(
+  #     environment if environment is not None else os.environ, "MINIINFER_TIER_KV", False
+  #   )
 
   def _build_vocab_mask(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
     fn = getattr(self, "vocab_mask_fn", None)
@@ -760,7 +809,9 @@ class LLMEngine:
     return mask
 
   # ===================== C++20 production request API =====================
-  def _register_request(self, req: Req, *, namespace_id: int = 0, sched_rank: Optional[int] = None) -> int:
+  def _register_request(
+    self, req: Req, *, namespace_id: int = 0, sched_rank: Optional[int] = None
+  ) -> int:
     prompt = req.origin_input_ids
     if not prompt:
       raise ValueError("a prompt must have at least one token")
@@ -785,7 +836,9 @@ class LLMEngine:
       retain_until_ns=retain_until_ns,
     )
 
-  def add_requests(self, prompts, sampling_params, *, namespace_ids=None, sched_ranks=None) -> List[int]:
+  def add_requests(
+    self, prompts, sampling_params, *, namespace_ids=None, sched_ranks=None
+  ) -> List[int]:
     if len(prompts) != len(sampling_params):
       raise ValueError("prompts and sampling_params length mismatch")
     encoded = [None] * len(prompts)
@@ -798,20 +851,29 @@ class LLMEngine:
       if encoded[index] is None:
         encoded[index] = list(prompt)
     # Preflight the entire API batch before accepting any request.
-    requests = [Req(*self._validate_request(tokens, params))
-                for tokens, params in zip(encoded, sampling_params)]
+    requests = [
+      Req(*self._validate_request(tokens, params))
+      for tokens, params in zip(encoded, sampling_params)
+    ]
     ns_list = namespace_ids if namespace_ids is not None else [0] * len(requests)
     rank_list = sched_ranks if sched_ranks is not None else [None] * len(requests)
-    return [self._register_request(req, namespace_id=ns, sched_rank=rk)
-            for req, ns, rk in zip(requests, ns_list, rank_list)]
+    return [
+      self._register_request(req, namespace_id=ns, sched_rank=rk)
+      for req, ns, rk in zip(requests, ns_list, rank_list)
+    ]
 
   def _validate_request(self, tokens, params):
-    return validate_request(tokens, params, self.config.max_context_len,
-                            self.config.text_hf_config.vocab_size)
+    return validate_request(
+      tokens, params, self.config.max_context_len, self.config.text_hf_config.vocab_size
+    )
 
-  def add_request(self, prompt, sampling_params=None, *, namespace_id: int = 0, sched_rank: Optional[int] = None) -> int:
+  def add_request(
+    self, prompt, sampling_params=None, *, namespace_id: int = 0, sched_rank: Optional[int] = None
+  ) -> int:
     params = sampling_params or SamplingParams()
-    return self.add_requests([prompt], [params], namespace_ids=[namespace_id], sched_ranks=[sched_rank])[0]
+    return self.add_requests(
+      [prompt], [params], namespace_ids=[namespace_id], sched_ranks=[sched_rank]
+    )[0]
 
   def submit_request(self, prompt, sampling_params=None) -> int:
     """Thread-safe enqueue; the serving thread alone calls the C++ scheduler."""
@@ -852,23 +914,41 @@ class LLMEngine:
       delta, full = "", ""
       if self._streaming:
         delta, _, full = self.detokenizer.decode_batch(
-          [client], [token], eos_token_id=-1 if req.ignore_eos else self.config.eos,
+          [client],
+          [token],
+          eos_token_id=-1 if req.ignore_eos else self.config.eos,
           return_full_text=True,
         )[0]
         if finished:
           delta += self.detokenizer.flush(client)
           self.detokenizer.cleanup(client)
-      outputs.append(RequestOutput(
-        request_id=client, delta_text=delta, full_text=full, token_id=token,
-        output_token_ids=list(req.output_ids), finished=finished, finish_reason=reason,
-      ))
+      outputs.append(
+        RequestOutput(
+          request_id=client,
+          delta_text=delta,
+          full_text=full,
+          token_id=token,
+          output_token_ids=list(req.output_ids),
+          finished=finished,
+          finish_reason=reason,
+        )
+      )
     for client in result.finished:
       if client in result.tokens:
         continue
       req = self._req_by_id[client]
       req.finished, req.finished_reason = True, "prefill"
-      outputs.append(RequestOutput(request_id=client, delta_text="", full_text="", token_id=None,
-                                   output_token_ids=list(req.output_ids), finished=True, finish_reason="prefill"))
+      outputs.append(
+        RequestOutput(
+          request_id=client,
+          delta_text="",
+          full_text="",
+          token_id=None,
+          output_token_ids=list(req.output_ids),
+          finished=True,
+          finish_reason="prefill",
+        )
+      )
     return StepOutput(
       outputs=outputs,
       num_prefill_tokens=result.num_prefill_tokens,
@@ -963,7 +1043,7 @@ class LLMEngine:
     for request in self._req_by_id.values():
       if not request.finished:
         request.finished = True
-        request.finished_reason = 'cancelled'
+        request.finished_reason = "cancelled"
     while not self._pending_requests.empty():
       self._pending_requests.get_nowait()
     self._started = False

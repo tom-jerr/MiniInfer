@@ -1,4 +1,5 @@
 """Physical KV tensors for the Rust scheduler; no Python page/request policy."""
+
 from __future__ import annotations
 
 import torch
@@ -16,10 +17,19 @@ class PhysicalKVStorage:
   """
 
   def __init__(
-    self, *, size: int, max_context_len: int, num_layers: int,
-    num_heads: int, head_dim: int, dtype: torch.dtype = torch.float16,
-    device: str = 'cuda', page_size: int = 256, state_pool=None,
-    kv_cache_dtype: torch.dtype | None = None, kv_cache_scale: float = 1.0,
+    self,
+    *,
+    size: int,
+    max_context_len: int,
+    num_layers: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: torch.dtype = torch.float16,
+    device: str = "cuda",
+    page_size: int = 256,
+    state_pool=None,
+    kv_cache_dtype: torch.dtype | None = None,
+    kv_cache_scale: float = 1.0,
     kv_views: list | None = None,
   ):
     self.size = size
@@ -33,9 +43,16 @@ class PhysicalKVStorage:
     self.reclaim_hook = None
     self.shrink_query = self.shrink_hook = None
     self.storage = MHAKVCacheStorage(
-      size=size, page_size=page_size, num_layers=num_layers,
-      num_heads=num_heads, head_dim=head_dim, dtype=dtype, device=device,
-      kv_dtype=self.kv_dtype, kv_scale=self.kv_scale, kv_views=kv_views,
+      size=size,
+      page_size=page_size,
+      num_layers=num_layers,
+      num_heads=num_heads,
+      head_dim=head_dim,
+      dtype=dtype,
+      device=device,
+      kv_dtype=self.kv_dtype,
+      kv_scale=self.kv_scale,
+      kv_views=kv_views,
     )
 
   def set_reclaim_hook(self, hook) -> None:
@@ -48,7 +65,7 @@ class PhysicalKVStorage:
     self.shrink_hook = hook
 
   def get_page_table(self, forward_batch, seq_len):
-    raise RuntimeError('Rust forward requires its explicit native_block_table')
+    raise RuntimeError("Rust forward requires its explicit native_block_table")
 
   def get_kv_buffer(self, layer_id):
     return self.storage.get_kv_buffer(layer_id)
@@ -59,5 +76,9 @@ class PhysicalKVStorage:
 
   def set_kv_buffer(self, layer_id, loc, cache_k, cache_v, *, loc_is_physical=False):
     self.storage.set_kv_buffer(
-      layer_id, loc, cache_k, cache_v, loc_is_physical=loc_is_physical,
+      layer_id,
+      loc,
+      cache_k,
+      cache_v,
+      loc_is_physical=loc_is_physical,
     )

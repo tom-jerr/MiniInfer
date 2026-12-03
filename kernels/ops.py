@@ -315,7 +315,16 @@ def attention_kv_int8(
   # out 必须紧凑：q 允许是行间带 stride 的视图（融合 qkv 切分），内核按紧凑布局写回。
   out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
   load_kernels().attention_kv_int8(
-    q, k_cache, v_cache, k_scales, v_scales, page_table, seq_lens, out, workspace, int(page_size),
+    q,
+    k_cache,
+    v_cache,
+    k_scales,
+    v_scales,
+    page_table,
+    seq_lens,
+    out,
+    workspace,
+    int(page_size),
     float(softmax_scale) if softmax_scale is not None else 0.0,
     0 if splits is None else int(splits),
   )
@@ -371,7 +380,14 @@ def attention_kv_f16(
   # out 必须紧凑：q 允许是行间带 stride 的视图（融合 qkv 切分），内核按紧凑布局写回。
   out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
   load_kernels().attention_kv_f16(
-    q, k_cache, v_cache, page_table, seq_lens, out, workspace, int(page_size),
+    q,
+    k_cache,
+    v_cache,
+    page_table,
+    seq_lens,
+    out,
+    workspace,
+    int(page_size),
     float(softmax_scale) if softmax_scale is not None else 0.0,
     0 if splits is None else int(splits),
   )
@@ -420,8 +436,11 @@ def attention_kv_int8_extend(
     raise ValueError("attention_kv_int8_extend expects q as [total_q, q_heads, head_dim]")
   if q.dtype not in (torch.float16, torch.bfloat16):
     raise ValueError("attention_kv_int8_extend requires an fp16 or bf16 query")
-  if qo_indptr.dtype != torch.int32 or page_table.dtype != torch.int32 or \
-      seq_lens.dtype != torch.int32:
+  if (
+    qo_indptr.dtype != torch.int32
+    or page_table.dtype != torch.int32
+    or seq_lens.dtype != torch.int32
+  ):
     raise ValueError("attention_kv_int8_extend requires int32 qo_indptr/page_table/seq_lens")
   if k_cache.dtype != torch.int8 or v_cache.dtype != torch.int8:
     raise ValueError("attention_kv_int8_extend requires int8 caches")
@@ -430,8 +449,17 @@ def attention_kv_int8_extend(
   # out 必须紧凑：q 允许是行间带 stride 的视图（融合 qkv 切分），内核按紧凑布局写回。
   out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
   load_kernels().attention_kv_int8_extend(
-    q, k_cache, v_cache, k_scales, v_scales, qo_indptr, page_table, seq_lens, out,
-    int(page_size), float(softmax_scale) if softmax_scale is not None else 0.0,
+    q,
+    k_cache,
+    v_cache,
+    k_scales,
+    v_scales,
+    qo_indptr,
+    page_table,
+    seq_lens,
+    out,
+    int(page_size),
+    float(softmax_scale) if softmax_scale is not None else 0.0,
   )
   return out
 

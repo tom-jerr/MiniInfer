@@ -24,7 +24,7 @@ def __getattr__(name: str):
       "get_activation": get_activation,
     }[name]
   if name in {"get_attention", "causal_mask", "AttentionImpl"}:
-    from .attention import get_attention, causal_mask, AttentionImpl
+    from .attention import AttentionImpl, causal_mask, get_attention
 
     return {
       "get_attention": get_attention,

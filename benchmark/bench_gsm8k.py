@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import argparse
@@ -125,6 +126,7 @@ def build_prompt(question: str, few_shot: Sequence[Dict[str, str]]) -> str:
 def build_engine(args):
   if args.backend == "python":
     from benchmark.python_reference import load_python_engine
+
     LLMEngine = load_python_engine()
   else:
     from miniinfer.engine.llm_engine import LLMEngine
@@ -163,7 +165,10 @@ def warmup(engine, backend: str, args) -> None:
     engine.generate(prompts, params, use_tqdm=False)
   else:
     from miniinfer.utils.sampling_params import SamplingParams
-    engine.generate(prompts, SamplingParams(temperature=0, max_tokens=4, ignore_eos=True), use_tqdm=False)
+
+    engine.generate(
+      prompts, SamplingParams(temperature=0, max_tokens=4, ignore_eos=True), use_tqdm=False
+    )
   import torch
 
   torch.cuda.synchronize()
@@ -172,7 +177,9 @@ def warmup(engine, backend: str, args) -> None:
 # ---------------------------------------------------------------- backends --
 
 
-def run_python(engine, prompt_ids: List[List[int]], args) -> Tuple[List[List[int]], float, Dict[str, Any]]:
+def run_python(
+  engine, prompt_ids: List[List[int]], args
+) -> Tuple[List[List[int]], float, Dict[str, Any]]:
   import torch
 
   from miniinfer.utils.sampling_params import SamplingParams
@@ -192,7 +199,11 @@ def run_python(engine, prompt_ids: List[List[int]], args) -> Tuple[List[List[int
     wave = args.submission_wave or len(prompt_ids)
     raw = []
     for offset in range(0, len(prompt_ids), wave):
-      raw.extend(engine.generate([list(p) for p in prompt_ids[offset:offset + wave]], params, use_tqdm=False))
+      raw.extend(
+        engine.generate(
+          [list(p) for p in prompt_ids[offset : offset + wave]], params, use_tqdm=False
+        )
+      )
     torch.cuda.synchronize()
     wall = time.perf_counter() - start
   finally:
@@ -202,7 +213,9 @@ def run_python(engine, prompt_ids: List[List[int]], args) -> Tuple[List[List[int
   return completions, wall, {"steps": steps["count"]}
 
 
-def run_rust(engine, prompt_ids: List[List[int]], args) -> Tuple[List[List[int]], float, Dict[str, Any]]:
+def run_rust(
+  engine, prompt_ids: List[List[int]], args
+) -> Tuple[List[List[int]], float, Dict[str, Any]]:
   import torch
 
   import miniinfer.engine.rust_control_plane as control_plane
@@ -276,12 +289,17 @@ def run_rust(engine, prompt_ids: List[List[int]], args) -> Tuple[List[List[int]]
     torch.cuda.synchronize()
     start = time.perf_counter()
     from miniinfer.utils.sampling_params import SamplingParams
+
     wave = args.submission_wave or len(prompt_ids)
     raw = []
     for offset in range(0, len(prompt_ids), wave):
-      raw.extend(engine.generate([list(p) for p in prompt_ids[offset:offset + wave]],
-                                SamplingParams(temperature=0, max_tokens=args.max_new, ignore_eos=True),
-                                use_tqdm=False))
+      raw.extend(
+        engine.generate(
+          [list(p) for p in prompt_ids[offset : offset + wave]],
+          SamplingParams(temperature=0, max_tokens=args.max_new, ignore_eos=True),
+          use_tqdm=False,
+        )
+      )
     completions = [list(row["token_ids"]) for row in raw]
     torch.cuda.synchronize()
     wall = time.perf_counter() - start
@@ -496,9 +514,7 @@ def compare(paths: Sequence[Path]) -> None:
   left_rows, right_rows = left["questions"], right["questions"]
   if [row["index"] for row in left_rows] != [row["index"] for row in right_rows]:
     raise SystemExit("the two result files do not cover the same questions")
-  same_tokens = sum(
-    row["tokens"] == other["tokens"] for row, other in zip(left_rows, right_rows)
-  )
+  same_tokens = sum(row["tokens"] == other["tokens"] for row, other in zip(left_rows, right_rows))
   same_answers = sum(
     row["predicted"] == other["predicted"] for row, other in zip(left_rows, right_rows)
   )
@@ -506,16 +522,18 @@ def compare(paths: Sequence[Path]) -> None:
     row["correct"] == other["correct"] for row, other in zip(left_rows, right_rows)
   )
   total = len(left_rows)
-  print(f"{'identical token streams':30s} {same_tokens:>22} / {total} "
-        f"({same_tokens / max(total, 1):.4f})")
-  print(f"{'identical final answers':30s} {same_answers:>22} / {total} "
-        f"({same_answers / max(total, 1):.4f})")
+  print(
+    f"{'identical token streams':30s} {same_tokens:>22} / {total} "
+    f"({same_tokens / max(total, 1):.4f})"
+  )
+  print(
+    f"{'identical final answers':30s} {same_answers:>22} / {total} "
+    f"({same_answers / max(total, 1):.4f})"
+  )
   print(f"{'identical correctness':30s} {same_correct:>22} / {total}")
 
   disagreements = [
-    (row, other)
-    for row, other in zip(left_rows, right_rows)
-    if row["tokens"] != other["tokens"]
+    (row, other) for row, other in zip(left_rows, right_rows) if row["tokens"] != other["tokens"]
   ]
   if disagreements:
     print(f"\nfirst {min(10, len(disagreements))} token-level disagreements:")
@@ -548,7 +566,9 @@ def selftest() -> None:
 
 
 def main() -> None:
-  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
   parser.add_argument("--backend", choices=("python", "rust"), default="rust")
   parser.add_argument("--model", default=DEFAULT_MODEL)
   parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
@@ -557,7 +577,12 @@ def main() -> None:
   parser.add_argument("--max-new", type=int, default=DEFAULTS["max_new"])
   parser.add_argument("--page-size", type=int, default=DEFAULTS["page_size"])
   parser.add_argument("--max-seqs", type=int, default=DEFAULTS["max_seqs"])
-  parser.add_argument("--submission-wave", type=int, default=0, help="Requests per submission wave; 0 queues the entire set")
+  parser.add_argument(
+    "--submission-wave",
+    type=int,
+    default=0,
+    help="Requests per submission wave; 0 queues the entire set",
+  )
   parser.add_argument("--max-context-len", type=int, default=DEFAULTS["max_context_len"])
   parser.add_argument("--gpu-util", type=float, default=DEFAULTS["gpu_util"])
   parser.add_argument(

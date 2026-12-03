@@ -1,15 +1,17 @@
 import os
-
-import torch
 from enum import Enum
+from typing import List, Optional
+
 import numpy as np
-from typing import Optional, List
-from miniinfer.utils import get_logger
-from .interface import IKVCacheStorage, ITokenAllocator, IRequestPool
+import torch
 import triton
 import triton.language as tl
+
 from kernels import store_kv_cache
 from kernels.ops import quantize_kv_int8, store_kv_cache_int8
+from miniinfer.utils import get_logger
+
+from .interface import IKVCacheStorage, IRequestPool, ITokenAllocator
 
 logger = get_logger(__name__)
 GB = 1024 * 1024 * 1024
@@ -111,20 +113,31 @@ class MHAKVCacheStorage(IKVCacheStorage):
       stride0 = 2 * num_layers * row_elems
       self._flat = torch.zeros(rows * stride0, dtype=self.kv_dtype, device=device)
       self.k_buffer = [
-        torch.as_strided(self._flat, (rows, num_heads, head_dim), (stride0, head_dim, 1),
-                         l * row_elems) for l in range(num_layers)
+        torch.as_strided(
+          self._flat, (rows, num_heads, head_dim), (stride0, head_dim, 1), l * row_elems
+        )
+        for l in range(num_layers)
       ]
       self.v_buffer = [
-        torch.as_strided(self._flat, (rows, num_heads, head_dim), (stride0, head_dim, 1),
-                         (l + num_layers) * row_elems) for l in range(num_layers)
+        torch.as_strided(
+          self._flat,
+          (rows, num_heads, head_dim),
+          (stride0, head_dim, 1),
+          (l + num_layers) * row_elems,
+        )
+        for l in range(num_layers)
       ]
     else:
       self.k_buffer = [
-        torch.zeros((size + self.page_size, num_heads, head_dim), dtype=self.kv_dtype, device=device)
+        torch.zeros(
+          (size + self.page_size, num_heads, head_dim), dtype=self.kv_dtype, device=device
+        )
         for _ in range(num_layers)
       ]
       self.v_buffer = [
-        torch.zeros((size + self.page_size, num_heads, head_dim), dtype=self.kv_dtype, device=device)
+        torch.zeros(
+          (size + self.page_size, num_heads, head_dim), dtype=self.kv_dtype, device=device
+        )
         for _ in range(num_layers)
       ]
 
@@ -148,8 +161,9 @@ class MHAKVCacheStorage(IKVCacheStorage):
     # 反向表：物理页 -> 持有它的虚拟页。搬迁要"换锁"（把目标物理页的原所有者换到源页），
     # 否则释放再重发那个虚拟页时会与别的页共享同一物理页 —— 静默数据损坏。
     inv = torch.zeros_like(self.page_map)
-    inv[self.page_map] = torch.arange(self.page_map.numel(), device=self.page_map.device,
-                                      dtype=self.page_map.dtype)
+    inv[self.page_map] = torch.arange(
+      self.page_map.numel(), device=self.page_map.device, dtype=self.page_map.dtype
+    )
     self.page_map_inv = inv
 
   # ---- 页组换出（P2）：页主序下整页是一条紧凑 envelope ----------------------
@@ -197,8 +211,9 @@ class MHAKVCacheStorage(IKVCacheStorage):
     if self.page_map is None:
       return locs
     safe = locs.long().clamp(min=0)
-    mapped = (self.page_map[safe // self.page_size] * self.page_size
-              + safe % self.page_size).to(locs.dtype)
+    mapped = (self.page_map[safe // self.page_size] * self.page_size + safe % self.page_size).to(
+      locs.dtype
+    )
     return torch.where(locs < 0, locs, mapped)
 
   def migrate_pages(self, virtual_pages: torch.Tensor, dst_physical: torch.Tensor) -> None:
@@ -494,8 +509,10 @@ class PagedTokenAllocator(ITokenAllocator):
     # 页号约定（见 clear()）：0 是哨兵，可用页号是 1..num_pages ⇒ 新页从 num_pages+1 开始，
     # 否则会重发当前最高页号、和已在 free_pages 里的那一页撞车（alloc_extend 的唯一性断言会炸）。
     new_free = torch.arange(
-      self.num_pages + 1, self.num_pages + 1 + extra_pages,
-      device=self.device, dtype=self.free_pages.dtype,
+      self.num_pages + 1,
+      self.num_pages + 1 + extra_pages,
+      device=self.device,
+      dtype=self.free_pages.dtype,
     )
     self.num_pages += extra_pages
     self.size += extra_pages * self.page_size

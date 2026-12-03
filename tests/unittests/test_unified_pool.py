@@ -24,8 +24,11 @@ SLOT = 256 << 10
 def _pool(total=4 * MiB, kv_span=2 * MiB, slots=4) -> UnifiedMemoryPool:
   """默认 4 槽 x 256KB = 1MiB 状态区，边界 state_start = 3MiB。"""
   return UnifiedMemoryPool(
-    total, kv_span_bytes=kv_span, device="cpu",
-    state_bytes=SLOT * slots, slot_bytes=SLOT,
+    total,
+    kv_span_bytes=kv_span,
+    device="cpu",
+    state_bytes=SLOT * slots,
+    slot_bytes=SLOT,
   )
 
 
@@ -33,8 +36,9 @@ def test_kv_and_state_views_share_one_buffer_without_overlap():
   pool = _pool()
   kv = pool.kv_view(0, 2 * MiB, dtype=torch.float16, shape=(MiB,))
   top = pool.state_slot_view(0, 0, SLOT, dtype=torch.float32, shape=(SLOT // 4,))
-  low = pool.state_slot_view(pool.num_state_slots - 1, 0, SLOT, dtype=torch.float32,
-                             shape=(SLOT // 4,))
+  low = pool.state_slot_view(
+    pool.num_state_slots - 1, 0, SLOT, dtype=torch.float32, shape=(SLOT // 4,)
+  )
   base = pool.buffer.data_ptr()
   for tensor in (kv, top, low):
     assert base <= tensor.data_ptr() < base + pool.total_bytes
@@ -48,12 +52,12 @@ def test_state_slots_anchor_right_and_release_without_moving():
   pool = _pool()
   base = pool.buffer.data_ptr()
   slot0 = pool.state_slot_view(0, 0, SLOT, dtype=torch.uint8, shape=(SLOT,))
-  assert slot0.data_ptr() == base + pool.total_bytes - SLOT          # slot 0 在最右端
+  assert slot0.data_ptr() == base + pool.total_bytes - SLOT  # slot 0 在最右端
   boundary = pool.state_start
   assert boundary == pool.total_bytes - 4 * SLOT
 
-  freed = pool.release_state_slots(2)                                 # 丢掉最靠近边界的 2 个槽
-  assert freed == 2 and pool.state_start == boundary + 2 * SLOT       # 边界上移
+  freed = pool.release_state_slots(2)  # 丢掉最靠近边界的 2 个槽
+  assert freed == 2 and pool.state_start == boundary + 2 * SLOT  # 边界上移
   assert pool.num_state_slots == 2
   again = pool.state_slot_view(0, 0, SLOT, dtype=torch.uint8, shape=(SLOT,))
   assert again.data_ptr() == slot0.data_ptr(), "回收不得让其余槽搬家"
@@ -74,14 +78,17 @@ def test_slot_index_and_span_are_validated():
     pool.state_slot_view(pool.num_state_slots, 0, SLOT, dtype=torch.uint8, shape=(SLOT,))
   # 层主序：KV 跨度伸进状态区必须构造期报错（否则后面几层切片与状态槽地址重叠）
   with pytest.raises(ValueError, match="越过状态区起点"):
-    UnifiedMemoryPool(4 * MiB, kv_span_bytes=3 * MiB, device="cpu",
-                      state_bytes=2 * MiB, slot_bytes=2 * MiB)
+    UnifiedMemoryPool(
+      4 * MiB, kv_span_bytes=3 * MiB, device="cpu", state_bytes=2 * MiB, slot_bytes=2 * MiB
+    )
   with pytest.raises(ValueError, match="整数倍"):
-    UnifiedMemoryPool(4 * MiB, kv_span_bytes=1 * MiB, device="cpu",
-                      state_bytes=SLOT + 1, slot_bytes=SLOT)
+    UnifiedMemoryPool(
+      4 * MiB, kv_span_bytes=1 * MiB, device="cpu", state_bytes=SLOT + 1, slot_bytes=SLOT
+    )
   # 合法边界：跨度正好等于边界（贴合但不重叠）
-  pool2 = UnifiedMemoryPool(4 * MiB, kv_span_bytes=2 * MiB, device="cpu",
-                            state_bytes=2 * MiB, slot_bytes=2 * MiB)
+  pool2 = UnifiedMemoryPool(
+    4 * MiB, kv_span_bytes=2 * MiB, device="cpu", state_bytes=2 * MiB, slot_bytes=2 * MiB
+  )
   assert pool2.kv_span_bytes == pool2.state_start
 
 
@@ -91,8 +98,14 @@ def test_compact_layout_may_oversubscribe_span_but_layer_major_may_not():
   紧凑寻址下已用字节 = 容量 × 每 token 字节（从 0 连续）⇒ 容量受边界约束就安全；
   层主序下"后面几层切片"会落进状态区（见 NaN 事故），所以跨度必须 ≤ 边界。
   """
-  pool = UnifiedMemoryPool(4 * MiB, kv_span_bytes=3 * MiB, device="cpu",
-                           state_bytes=2 * MiB, slot_bytes=2 * MiB, compact_kv=True)
+  pool = UnifiedMemoryPool(
+    4 * MiB,
+    kv_span_bytes=3 * MiB,
+    device="cpu",
+    state_bytes=2 * MiB,
+    slot_bytes=2 * MiB,
+    compact_kv=True,
+  )
   assert pool.kv_span_bytes > pool.state_start  # 允许超分
   assert pool.kv_capacity_bytes() == pool.state_start
 
@@ -101,24 +114,25 @@ def test_boundary_side_slot_reclaim_keeps_other_addresses():
   """回收边界侧（下标最大）空闲槽：其余槽地址不变、无需搬数据/重切视图。"""
   from miniinfer.kvcache.state_pool import HybridStateSpec, StatePool
 
-  spec = HybridStateSpec(num_layers=1, num_value_heads=1, key_head_dim=2, value_head_dim=2,
-                         conv_dim=2, conv_kernel=2)
+  spec = HybridStateSpec(
+    num_layers=1, num_value_heads=1, key_head_dim=2, value_head_dim=2, conv_dim=2, conv_kernel=2
+  )
   pool_bytes = _pool(slots=4)
   views = {"recurrent": [], "conv": [], "recurrent_scale": None}
   for slot in range(4):
     views["recurrent"].append(
-      pool_bytes.state_slot_view(slot, 0, 16, dtype=torch.float32, shape=(2, 2)))
-    views["conv"].append(
-      pool_bytes.state_slot_view(slot, 16, 8, dtype=torch.float32, shape=(2,)))
+      pool_bytes.state_slot_view(slot, 0, 16, dtype=torch.float32, shape=(2, 2))
+    )
+    views["conv"].append(pool_bytes.state_slot_view(slot, 16, 8, dtype=torch.float32, shape=(2,)))
   sp = StatePool(spec, num_slots=4, device="cpu", views=views)
   keep = sp.recurrent(0, 0).data_ptr()
-  sp.acquire(3)                        # 活槽在边界侧 -> 一个都不能回收
+  sp.acquire(3)  # 活槽在边界侧 -> 一个都不能回收
   assert sp.reclaim_tail_slots(2) == 0
   sp.release(3)
   assert sp.reclaim_tail_slots(2) == 2 and sp.num_slots == 2
   assert sp.recurrent(0, 0).data_ptr() == keep, "存活槽地址不得变化"
   assert pool_bytes.release_state_slots(2) == 2
-  assert pool_bytes.state_start == 4 * MiB - 2 * SLOT      # 边界上移，字节就地归 KV
+  assert pool_bytes.state_start == 4 * MiB - 2 * SLOT  # 边界上移，字节就地归 KV
 
 
 def test_grow_capacity_hands_back_pages_after_yield():
@@ -129,7 +143,7 @@ def test_grow_capacity_hands_back_pages_after_yield():
   before_pages = alloc.num_pages
   out = alloc.alloc(32)
   assert out is not None
-  assert alloc.grow_capacity(48) == 48           # 3 页
+  assert alloc.grow_capacity(48) == 48  # 3 页
   assert alloc.num_pages == before_pages + 3
   assert alloc.available_size() == 48
   rest = alloc.alloc(48)
@@ -138,21 +152,25 @@ def test_grow_capacity_hands_back_pages_after_yield():
 
 
 def test_joint_budget_gives_states_the_slack_and_keeps_kv_minimum():
-  kv, state = plan_unified_split(8 * MiB, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB,
-                                 state_slots_wanted=4)
+  kv, state = plan_unified_split(
+    8 * MiB, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB, state_slots_wanted=4
+  )
   assert kv == 4 * MiB and state == 4 * MiB
   # 想要更多槽：KV 相应变少（两端是同一份预算）
-  kv2, state2 = plan_unified_split(8 * MiB, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB,
-                                   state_slots_wanted=6)
+  kv2, state2 = plan_unified_split(
+    8 * MiB, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB, state_slots_wanted=6
+  )
   assert state2 == 6 * MiB and kv2 == 2 * MiB
   # 状态字节永远是**整槽**（半槽字节既浪费又建不出视图）
-  kv3, state3 = plan_unified_split(8 * MiB + 100, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB,
-                                   state_slots_wanted=5)
+  kv3, state3 = plan_unified_split(
+    8 * MiB + 100, kv_bytes_min=2 * MiB, state_slot_bytes=1 * MiB, state_slots_wanted=5
+  )
   assert state3 % (1 * MiB) == 0 and kv3 + state3 == 8 * MiB + 100 or True
   # 最小需求不满足 -> 报错而不是静默超分
   with pytest.raises(ValueError, match="不可行"):
-    plan_unified_split(1 * MiB, kv_bytes_min=1 * MiB, state_slot_bytes=1 * MiB,
-                       state_slots_wanted=1)
+    plan_unified_split(
+      1 * MiB, kv_bytes_min=1 * MiB, state_slot_bytes=1 * MiB, state_slots_wanted=1
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="KV 存储是 CUDA 张量")
@@ -162,8 +180,13 @@ def test_page_map_translation_and_migration():
 
   page_size, heads, dim = 16, 1, 128
   storage = MHAKVCacheStorage(
-    size=page_size * 4, page_size=page_size, num_layers=1, num_heads=heads,
-    head_dim=dim, dtype=torch.bfloat16, device="cuda",
+    size=page_size * 4,
+    page_size=page_size,
+    num_layers=1,
+    num_heads=heads,
+    head_dim=dim,
+    dtype=torch.bfloat16,
+    device="cuda",
   )
   a = torch.ones(page_size, heads, dim, dtype=torch.bfloat16, device="cuda")
   locs = torch.arange(page_size, device="cuda", dtype=torch.int64)
@@ -193,12 +216,16 @@ def test_plan_state_slots_derives_from_concurrency_with_caps(monkeypatch):
   from miniinfer.engine.llm_engine import LLMEngine
   from miniinfer.kvcache.state_pool import HybridStateSpec
 
-  spec = HybridStateSpec(num_layers=1, num_value_heads=1, key_head_dim=2, value_head_dim=2,
-                         conv_dim=2, conv_kernel=2)
+  spec = HybridStateSpec(
+    num_layers=1, num_value_heads=1, key_head_dim=2, value_head_dim=2, conv_dim=2, conv_kernel=2
+  )
   slot_bytes = spec.bytes_per_snapshot()
   cfg = SimpleNamespace(max_num_seqs=4)
-  for key in ("MINIINFER_HYBRID_STATE_SLOTS", "MINIINFER_HYBRID_STATE_SLOT_RATIO",
-              "MINIINFER_HYBRID_STATE_MAX_MB"):
+  for key in (
+    "MINIINFER_HYBRID_STATE_SLOTS",
+    "MINIINFER_HYBRID_STATE_SLOT_RATIO",
+    "MINIINFER_HYBRID_STATE_MAX_MB",
+  ):
     monkeypatch.delenv(key, raising=False)
 
   # 默认 ratio=3 -> 12 槽（无字节上限时不做封顶）
@@ -228,13 +255,13 @@ def test_view_guards_reject_misaligned_or_out_of_range_requests():
   """视图是把一段字节重解释成 dtype：不对齐/越界必须当场报错，不能返回错位视图。"""
   pool = _pool()
   with pytest.raises(ValueError):
-    pool.kv_view(1, 8, dtype=torch.int32, shape=(2,))   # 起始未按 dtype 对齐
+    pool.kv_view(1, 8, dtype=torch.int32, shape=(2,))  # 起始未按 dtype 对齐
   with pytest.raises(ValueError):
-    pool.kv_view(0, 6, dtype=torch.int32, shape=(1,))   # 字节数不是 itemsize 的整数倍
+    pool.kv_view(0, 6, dtype=torch.int32, shape=(1,))  # 字节数不是 itemsize 的整数倍
   with pytest.raises(ValueError):
-    pool.kv_view(0, 8, dtype=torch.int32, shape=(3,))   # shape 与字节数不匹配
+    pool.kv_view(0, 8, dtype=torch.int32, shape=(3,))  # shape 与字节数不匹配
   with pytest.raises(ValueError):
-    pool._region(pool.total_bytes, 16)                  # 越界
+    pool._region(pool.total_bytes, 16)  # 越界
 
 
 def test_ctor_rejects_unaligned_budget_and_half_slots():
@@ -286,9 +313,7 @@ def test_plan_unified_split_hands_out_whole_slots():
 
 def test_plan_unified_split_rejects_an_infeasible_budget():
   with pytest.raises(ValueError):
-    plan_unified_split(
-      3 * MiB, kv_bytes_min=3 * MiB, state_slot_bytes=MiB, state_slots_wanted=1
-    )
+    plan_unified_split(3 * MiB, kv_bytes_min=3 * MiB, state_slot_bytes=MiB, state_slots_wanted=1)
 
 
 def _fake_hybrid_spec(layers=2, value_heads=2, key_dim=4, value_dim=4, conv_dim=8, conv_kernel=2):
@@ -311,9 +336,9 @@ def _fake_hybrid_spec(layers=2, value_heads=2, key_dim=4, value_dim=4, conv_dim=
 def test_unified_state_views_do_not_alias_across_slots():
   """回归：每槽视图必须从**槽内偏移 0** 起算，否则所有槽共享同一段字节。
 
-    曾经的实现把 `within` 跨槽累加（off 不在 slot 循环里归零），slot s 的视图落在
-    `total - slot_bytes + off`：单份快照看不出问题，两份快照（多轮复用 / 两个会话）
-    就会互相覆盖——正是"前缀命中但 token 变了"的那类现场。
+  曾经的实现把 `within` 跨槽累加（off 不在 slot 循环里归零），slot s 的视图落在
+  `total - slot_bytes + off`：单份快照看不出问题，两份快照（多轮复用 / 两个会话）
+  就会互相覆盖——正是"前缀命中但 token 变了"的那类现场。
   """
   from miniinfer.engine.llm_engine import LLMEngine
 
@@ -325,8 +350,11 @@ def test_unified_state_views_do_not_alias_across_slots():
   slot = per_layer * spec.num_layers
   slots = 3
   buffer = UnifiedMemoryPool(
-    3 * MiB, kv_span_bytes=MiB, device="cpu",
-    state_bytes=slot * slots, slot_bytes=slot,
+    3 * MiB,
+    kv_span_bytes=MiB,
+    device="cpu",
+    state_bytes=slot * slots,
+    slot_bytes=slot,
   )
   views, state_off = LLMEngine._build_unified_state_views(
     buffer, spec, state_slots=slots, want_scale=False

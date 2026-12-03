@@ -1,7 +1,8 @@
 import huggingface_hub
-from miniinfer.layers.attention import scaled_dot_product_attention_grouped
 import numpy as np
 import torch
+
+from miniinfer.layers.attention import scaled_dot_product_attention_grouped
 
 DEVICES = [torch.device("cpu"), torch.device("cuda")]
 DEVICES_IDS = ["cpu", "cuda"]
@@ -190,6 +191,7 @@ def qwen_2_7b_model_exists() -> bool:
 # Naive Attention Backend (No KV Cache)
 # ============================================================================
 import torch.nn as nn
+
 from miniinfer.scheduler.scheduler_batch import ForwardBatch, ForwardMode
 
 

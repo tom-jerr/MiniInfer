@@ -1,8 +1,8 @@
 import types
 
 import torch
-
 from benchmark.python_reference import load_python_scheduler
+
 Scheduler = load_python_scheduler()
 from miniinfer.scheduler.scheduler_batch import Req, ScheduledBatch
 from miniinfer.utils.sampling_params import SamplingParams

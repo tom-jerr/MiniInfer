@@ -1,9 +1,11 @@
-import torch
 import pytest
+import torch
 from transformers import Qwen2Config as HFQwen2Config, Qwen2Model as HFQwen2Model
-from miniinfer.models.fused_qwen2 import Qwen2Model
-from miniinfer.loader.weight import _merge_state_dict
+
 from miniinfer.config.model.qwen2 import Qwen2Config
+from miniinfer.loader.weight import _merge_state_dict
+from miniinfer.models.fused_qwen2 import Qwen2Model
+
 from ..utils import assert_allclose, create_simple_forward_batch
 
 

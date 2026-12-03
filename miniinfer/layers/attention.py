@@ -1,10 +1,12 @@
 from __future__ import annotations
+
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from typing import TYPE_CHECKING
+
 from .linear import linear, softmax
 
 if TYPE_CHECKING:
@@ -102,7 +104,9 @@ class SimpleMultiHeadAttention(nn.Module):
       linear(key, self.wk, kind="qkv").reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
     )
     projection_v = (
-      linear(value, self.wv, kind="qkv").reshape(N, L, self.num_heads, self.head_dim).transpose(1, 2)
+      linear(value, self.wv, kind="qkv")
+      .reshape(N, L, self.num_heads, self.head_dim)
+      .transpose(1, 2)
     )
     x = scaled_dot_product_attention_simple(
       projection_q, projection_k, projection_v, self.scale, mask
@@ -230,7 +234,7 @@ def ref_scaled_dot_product_attention(
   return attn_weight @ value
 
 
-from flash_attn import flash_attn_qkvpacked_func, flash_attn_func
+from flash_attn import flash_attn_func, flash_attn_qkvpacked_func
 
 
 def flash_attn_wrapper(
@@ -300,9 +304,7 @@ def get_attention(name: str) -> Callable:
   """
   if name not in ATTENTION_IMPLEMENTATIONS:
     available = ", ".join(ATTENTION_IMPLEMENTATIONS.keys())
-    raise ValueError(
-      f"Unknown attention implementation: '{name}'. " f"Available options: {available}"
-    )
+    raise ValueError(f"Unknown attention implementation: '{name}'. Available options: {available}")
   return ATTENTION_IMPLEMENTATIONS[name]
 
 

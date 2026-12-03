@@ -20,14 +20,12 @@
 //
 // ``kernels/ops.py`` validates shapes/dtypes and picks the bucket.
 
-#include "../common.h"
-
 #include <cstdint>
-
 #include <cute/tensor.hpp>
-
 #include <cutlass/bfloat16.h>
 #include <cutlass/half.h>
+
+#include "../common.h"
 
 namespace miniinfer::kernel {
 namespace {
@@ -55,9 +53,8 @@ using TiledMma = TiledMMA<MMA_Atom<MmaAtom>, Layout<Shape<_2, _2, _1>>, Tile<_32
 // 16 int8 (one 16-byte vector) per thread per access; ZFILL turns a predicated
 // off copy into a zero fill, which is what the K residue needs.
 using GmemCopyAtom = Copy_Atom<SM80_CP_ASYNC_CACHEALWAYS_ZFILL<uint128_t>, int8_t>;
-using GmemTiledCopy = decltype(make_tiled_copy(GmemCopyAtom{},
-                                               Layout<Shape<_32, _4>, Stride<_4, _1>>{},
-                                               Layout<Shape<_1, _16>>{}));
+using GmemTiledCopy =
+    decltype(make_tiled_copy(GmemCopyAtom{}, Layout<Shape<_32, _4>, Stride<_4, _1>>{}, Layout<Shape<_1, _16>>{}));
 using SmemCopyAtomA = Copy_Atom<SM75_U32x4_LDSM_N, int8_t>;  // 16x32 A operand
 using SmemCopyAtomB = Copy_Atom<SM75_U32x2_LDSM_N, int8_t>;  // 8x32 B operand
 
@@ -67,20 +64,16 @@ struct W8A8SharedStorage {
 };
 
 template <class Element>
-__global__ __launch_bounds__(kThreads) void W8A8Kernel(const int8_t* __restrict__ A,
-                                                       const int8_t* __restrict__ B,
+__global__ __launch_bounds__(kThreads) void W8A8Kernel(const int8_t* __restrict__ A, const int8_t* __restrict__ B,
                                                        const Element* __restrict__ x_scale,
-                                                       const Element* __restrict__ w_scale,
-                                                       Element* __restrict__ C, int M, int N,
-                                                       int K) {
+                                                       const Element* __restrict__ w_scale, Element* __restrict__ C,
+                                                       int M, int N, int K) {
   extern __shared__ char smem_raw[];
   auto& smem = *reinterpret_cast<W8A8SharedStorage*>(smem_raw);
-  auto sA_layout =
-      make_layout(make_shape(Int<kBlkM>{}, Int<kBlkK>{}, Int<kPipes>{}),
-                  make_stride(Int<kStrideA>{}, Int<1>{}, Int<kBlkM * kStrideA>{}));
-  auto sB_layout =
-      make_layout(make_shape(Int<kBlkN>{}, Int<kBlkK>{}, Int<kPipes>{}),
-                  make_stride(Int<kStrideB>{}, Int<1>{}, Int<kBlkN * kStrideB>{}));
+  auto sA_layout = make_layout(make_shape(Int<kBlkM>{}, Int<kBlkK>{}, Int<kPipes>{}),
+                               make_stride(Int<kStrideA>{}, Int<1>{}, Int<kBlkM * kStrideA>{}));
+  auto sB_layout = make_layout(make_shape(Int<kBlkN>{}, Int<kBlkK>{}, Int<kPipes>{}),
+                               make_stride(Int<kStrideB>{}, Int<1>{}, Int<kBlkN * kStrideB>{}));
   Tensor sA = make_tensor(make_smem_ptr(smem.a), sA_layout);  // (kBlkM, kBlkK, pipe)
   Tensor sB = make_tensor(make_smem_ptr(smem.b), sB_layout);  // (kBlkN, kBlkK, pipe)
 
@@ -128,8 +121,8 @@ __global__ __launch_bounds__(kThreads) void W8A8Kernel(const int8_t* __restrict_
 
   TiledMma mma{};
   ThrMMA thr_mma = mma.get_thread_slice(threadIdx.x);
-  Tensor gC = local_tile(make_tensor(make_gmem_ptr(C), make_shape(M, N), make_stride(N, Int<1>{})),
-                         cta_tiler, cta_coord, Step<_1, _1, X>{});
+  Tensor gC = local_tile(make_tensor(make_gmem_ptr(C), make_shape(M, N), make_stride(N, Int<1>{})), cta_tiler,
+                         cta_coord, Step<_1, _1, X>{});
   Tensor tCgC = thr_mma.partition_C(gC);  // (MMA,MMA_M,MMA_N)
   Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
   Tensor tCrB = thr_mma.partition_fragment_B(sB(_, _, 0));
@@ -233,10 +226,11 @@ constexpr int kGemvMaxRows = 32;
 
 // y[m, c] = x_scale[m] * w_scale[c] * sum_k xq[m, k] * wq[c, k].
 template <class Element, int kRows, int kCols>
-__global__ __launch_bounds__(kGemvThreads) void GemvW8A8Kernel(
-    const uint4* __restrict__ xq, const int4* __restrict__ wq,
-    const Element* __restrict__ x_scale, const Element* __restrict__ w_scale,
-    Element* __restrict__ y, int m, int n, int k) {
+__global__ __launch_bounds__(kGemvThreads) void GemvW8A8Kernel(const uint4* __restrict__ xq,
+                                                               const int4* __restrict__ wq,
+                                                               const Element* __restrict__ x_scale,
+                                                               const Element* __restrict__ w_scale,
+                                                               Element* __restrict__ y, int m, int n, int k) {
   __shared__ uint4 xs[kRows * kGemvChunkVecs];
   const int lane = threadIdx.x;
   const int k_vecs = k / 16;  // uint4 per row; K is a multiple of 16
@@ -319,17 +313,17 @@ struct W8A8GemvPlan {
 // Same bucket idea as the fp16 GEMV: few rows leave little ILP per thread, so
 // those shapes get more columns per thread.
 constexpr W8A8GemvPlan W8A8Plan(int64_t m) {
-  return m <= 1 ? W8A8GemvPlan{1, 4}
-       : m <= 2 ? W8A8GemvPlan{2, 4}
-       : m <= 4 ? W8A8GemvPlan{4, 4}
-       : m <= 8 ? W8A8GemvPlan{8, 2}
-       : m <= 16 ? W8A8GemvPlan{16, 2}
-       : W8A8GemvPlan{kGemvMaxRows, 2};
+  return m <= 1    ? W8A8GemvPlan{1, 4}
+         : m <= 2  ? W8A8GemvPlan{2, 4}
+         : m <= 4  ? W8A8GemvPlan{4, 4}
+         : m <= 8  ? W8A8GemvPlan{8, 2}
+         : m <= 16 ? W8A8GemvPlan{16, 2}
+                   : W8A8GemvPlan{kGemvMaxRows, 2};
 }
 
 template <class Element>
-void LaunchGemvW8A8(const void* x, const void* w, const void* x_scale, const void* w_scale,
-                    void* y, int64_t m, int64_t n, int64_t k, cudaStream_t stream) {
+void LaunchGemvW8A8(const void* x, const void* w, const void* x_scale, const void* w_scale, void* y, int64_t m,
+                    int64_t n, int64_t k, cudaStream_t stream) {
   const auto* x_vecs = static_cast<const uint4*>(x);
   const auto* w_vecs = static_cast<const int4*>(w);
   const auto* xs_ptr = static_cast<const Element*>(x_scale);
@@ -339,12 +333,11 @@ void LaunchGemvW8A8(const void* x, const void* w, const void* x_scale, const voi
   const int ni = static_cast<int>(n);
   const int ki = static_cast<int>(k);
   const W8A8GemvPlan plan = W8A8Plan(m);
-  const dim3 grid(static_cast<unsigned>((n + kGemvThreads * plan.cols - 1) /
-                                        (kGemvThreads * plan.cols)),
+  const dim3 grid(static_cast<unsigned>((n + kGemvThreads * plan.cols - 1) / (kGemvThreads * plan.cols)),
                   static_cast<unsigned>((m + plan.rows - 1) / plan.rows));
-#define MINIINFER_W8A8_GEMV(kRows, kCols)                                        \
-  GemvW8A8Kernel<Element, kRows, kCols><<<grid, kGemvThreads, 0, stream>>>(      \
-      x_vecs, w_vecs, xs_ptr, ws_ptr, out, rows, ni, ki)
+#define MINIINFER_W8A8_GEMV(kRows, kCols) \
+  GemvW8A8Kernel<Element, kRows, kCols>   \
+      <<<grid, kGemvThreads, 0, stream>>>(x_vecs, w_vecs, xs_ptr, ws_ptr, out, rows, ni, ki)
   switch (plan.rows) {
     case 1:
       MINIINFER_W8A8_GEMV(1, 4);
@@ -373,8 +366,8 @@ void LaunchGemvW8A8(const void* x, const void* w, const void* x_scale, const voi
 // ---------------------------------------------------------------------------
 
 template <class Element>
-void LaunchW8A8(const void* x, const void* w, const void* x_scale, const void* w_scale, void* out,
-                int64_t m, int64_t n, int64_t k, int64_t gemv_max_rows, cudaStream_t stream) {
+void LaunchW8A8(const void* x, const void* w, const void* x_scale, const void* w_scale, void* out, int64_t m, int64_t n,
+                int64_t k, int64_t gemv_max_rows, cudaStream_t stream) {
   if (m <= gemv_max_rows) {
     LaunchGemvW8A8<Element>(x, w, x_scale, w_scale, out, m, n, k, stream);
     return;
@@ -383,18 +376,15 @@ void LaunchW8A8(const void* x, const void* w, const void* x_scale, const void* w
   const int smem_size = sizeof(W8A8SharedStorage);
   cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
   // Grid: blockIdx.x walks M (the A tile), blockIdx.y walks N.
-  const dim3 grid(static_cast<unsigned>((m + kBlkM - 1) / kBlkM),
-                  static_cast<unsigned>((n + kBlkN - 1) / kBlkN));
-  kernel<<<grid, kThreads, smem_size, stream>>>(static_cast<const int8_t*>(x),
-                                                static_cast<const int8_t*>(w),
+  const dim3 grid(static_cast<unsigned>((m + kBlkM - 1) / kBlkM), static_cast<unsigned>((n + kBlkN - 1) / kBlkN));
+  kernel<<<grid, kThreads, smem_size, stream>>>(static_cast<const int8_t*>(x), static_cast<const int8_t*>(w),
                                                 static_cast<const Element*>(x_scale),
-                                                static_cast<const Element*>(w_scale),
-                                                static_cast<Element*>(out), static_cast<int>(m),
-                                                static_cast<int>(n), static_cast<int>(k));
+                                                static_cast<const Element*>(w_scale), static_cast<Element*>(out),
+                                                static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
 }
 
-void GemmW8A8(ffi::TensorView x, ffi::TensorView w, ffi::TensorView x_scale,
-              ffi::TensorView w_scale, ffi::TensorView out, int64_t gemv_max_rows) {
+void GemmW8A8(ffi::TensorView x, ffi::TensorView w, ffi::TensorView x_scale, ffi::TensorView w_scale,
+              ffi::TensorView out, int64_t gemv_max_rows) {
   const std::pair<ffi::TensorView, const char*> tensors[] = {
       {x, "x"}, {w, "w"}, {x_scale, "x_scale"}, {w_scale, "w_scale"}, {out, "out"}};
   for (const auto& [tensor, name] : tensors) {
@@ -403,26 +393,21 @@ void GemmW8A8(ffi::TensorView x, ffi::TensorView w, ffi::TensorView x_scale,
   }
   CheckSameDevice(x, w, "x", "w");
   CheckSameDevice(x, out, "x", "out");
-  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError)
-      << "gemm_w8a8: x/w/out must be 2-D";
+  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError) << "gemm_w8a8: x/w/out must be 2-D";
   TVM_FFI_CHECK(x.dtype().code == kDLInt && x.dtype().bits == 8 && x.dtype().lanes == 1, TypeError)
       << "gemm_w8a8: x must be int8";
   TVM_FFI_CHECK(SameDType(x, w), TypeError) << "gemm_w8a8: w must be int8 like x";
   TVM_FFI_CHECK(SameDType(x_scale, out) && SameDType(w_scale, out), TypeError)
       << "gemm_w8a8: x_scale/w_scale must share the output dtype";
-  TVM_FFI_CHECK((out.dtype().code == kDLFloat || out.dtype().code == kDLBfloat) &&
-                    out.dtype().bits == 16,
-                TypeError)
+  TVM_FFI_CHECK((out.dtype().code == kDLFloat || out.dtype().code == kDLBfloat) && out.dtype().bits == 16, TypeError)
       << "gemm_w8a8: out must be fp16 or bf16";
   const int64_t m = x.size(0);
   const int64_t k = x.size(1);
   const int64_t n = w.size(0);
   TVM_FFI_CHECK(w.size(1) == k && out.size(0) == m && out.size(1) == n, ValueError)
       << "gemm_w8a8: expected x[M,K] @ w[N,K]^T -> out[M,N]";
-  TVM_FFI_CHECK(x_scale.ndim() == 1 && x_scale.size(0) == m, ValueError)
-      << "gemm_w8a8: x_scale must be [M]";
-  TVM_FFI_CHECK(w_scale.ndim() == 1 && w_scale.size(0) == n, ValueError)
-      << "gemm_w8a8: w_scale must be [N]";
+  TVM_FFI_CHECK(x_scale.ndim() == 1 && x_scale.size(0) == m, ValueError) << "gemm_w8a8: x_scale must be [M]";
+  TVM_FFI_CHECK(w_scale.ndim() == 1 && w_scale.size(0) == n, ValueError) << "gemm_w8a8: w_scale must be [N]";
   TVM_FFI_CHECK(k % 16 == 0 && m > 0 && n > 0 && k > 0, ValueError)
       << "gemm_w8a8: K must be a multiple of 16 and M/N/K non-empty";
   TVM_FFI_CHECK(m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX, ValueError)
@@ -445,8 +430,7 @@ void GemmW8A8(ffi::TensorView x, ffi::TensorView w, ffi::TensorView x_scale,
     LaunchW8A8<half>(x_ptr, w_ptr, xs_ptr, ws_ptr, out_ptr, m, n, k, gemv_max_rows, stream);
   } else {
     TVM_FFI_CHECK(dtype.code == kDLBfloat, TypeError) << "gemm_w8a8: unsupported dtype";
-    LaunchW8A8<cutlass::bfloat16_t>(x_ptr, w_ptr, xs_ptr, ws_ptr, out_ptr, m, n, k, gemv_max_rows,
-                                    stream);
+    LaunchW8A8<cutlass::bfloat16_t>(x_ptr, w_ptr, xs_ptr, ws_ptr, out_ptr, m, n, k, gemv_max_rows, stream);
   }
   TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
 }

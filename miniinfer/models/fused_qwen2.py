@@ -1,13 +1,10 @@
 from typing import Any, Dict, Optional
 
-from miniinfer.scheduler.scheduler_batch import ForwardBatch
-
-from .base import BaseModelOutput
 import torch
 import torch.nn as nn
-from kernels.triton.silu_mul import SiluAndMul
-from miniinfer.layers.attention import AttentionImpl
 
+from kernels.triton.silu_mul import SiluAndMul
+from miniinfer.config.model.qwen2 import Qwen2Config
 from miniinfer.layers import (
   AttentionImpl,
   LMHead,
@@ -17,9 +14,12 @@ from miniinfer.layers import (
   get_activation,
   get_attention,
 )
+from miniinfer.layers.attention import AttentionImpl
 from miniinfer.layers.linear import linear
-from miniinfer.config.model.qwen2 import Qwen2Config
 from miniinfer.loader.weight import WeightLoaderMixin
+from miniinfer.scheduler.scheduler_batch import ForwardBatch
+
+from .base import BaseModelOutput
 
 
 class Qwen2Attention(nn.Module, WeightLoaderMixin):
@@ -344,9 +344,7 @@ class Qwen2ForCausalLM(nn.Module, WeightLoaderMixin):
         # BCG supplies a fixed-address index buffer.  Updating its contents
         # before replay changes which rows are projected without introducing a
         # capture-unsafe CPU -> CUDA allocation inside model.forward().
-        hidden_states_for_logits = hidden_states.index_select(
-          0, static_last_token_indices
-        )
+        hidden_states_for_logits = hidden_states.index_select(0, static_last_token_indices)
       elif extend_lens:
         if hidden_states.dim() == 2:
           # hidden_states: [total_tokens, hidden]

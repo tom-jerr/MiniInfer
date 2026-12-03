@@ -4,6 +4,7 @@ project(miniinfer_scheduler LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Header-only core: zero libtorch / CUDA linkage.
 add_library(miniinfer_scheduler_core INTERFACE)

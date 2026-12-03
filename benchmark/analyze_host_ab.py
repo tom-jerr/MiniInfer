@@ -25,11 +25,24 @@ import random
 import statistics
 from pathlib import Path
 
-ENDPOINTS = ("ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms",
-             "wall_s", "output_tps", "t0_ttft_ms")
+ENDPOINTS = (
+  "ttft_p50_ms",
+  "ttft_p99_ms",
+  "tpot_p50_ms",
+  "tpot_p99_ms",
+  "wall_s",
+  "output_tps",
+  "t0_ttft_ms",
+)
 #: Ratios where "higher is worse" (candidate/baseline) and "higher is better".
-LOWER_IS_BETTER = ("ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms", "wall_s",
-                   "t0_ttft_ms")
+LOWER_IS_BETTER = (
+  "ttft_p50_ms",
+  "ttft_p99_ms",
+  "tpot_p50_ms",
+  "tpot_p99_ms",
+  "wall_s",
+  "t0_ttft_ms",
+)
 NON_INFERIOR_BOUND = 1.03
 THROUGHPUT_BOUND = 0.97
 BOOTSTRAP_RESAMPLES = 20000
@@ -48,12 +61,11 @@ def arm_endpoints(payload: dict) -> dict[str, float]:
   metrics = payload["runs"][0]["metrics"]
   rows = metrics["rows"]
   ttfts = [float(row["ttft_s"]) * 1e3 for row in rows]
-  tpots = [
-    float(row["turn_wall_s"]) * 1e3 / max(int(row["output_tokens"]), 1) for row in rows
-  ]
+  tpots = [float(row["turn_wall_s"]) * 1e3 / max(int(row["output_tokens"]), 1) for row in rows]
   tpot_from_gen = [
     (float(row["output_tokens"]) - 1) / row["decode_tps"] * 1e3
-    for row in rows if row["decode_tps"] > 0
+    for row in rows
+    if row["decode_tps"] > 0
   ]
   first_turn = [float(row["ttft_s"]) * 1e3 for row in rows if row["turn"] == 0]
   return {
@@ -86,10 +98,7 @@ def arm_tier(payload: dict) -> dict:
 
 def tokens_by_key(payload: dict) -> dict[str, tuple]:
   rows = payload["runs"][0]["metrics"]["rows"]
-  return {
-    f"{row['session_id']}#{row['turn']}": tuple(row.get("output_ids") or ())
-    for row in rows
-  }
+  return {f"{row['session_id']}#{row['turn']}": tuple(row.get("output_ids") or ()) for row in rows}
 
 
 def bootstrap_ci(values: list[float], *, fraction: float = 0.025) -> tuple[float, float]:
@@ -110,9 +119,11 @@ def compare_blocks(blocks: list[dict]) -> dict:
   """Per-endpoint paired ratios and their bootstrap CIs."""
   report: dict = {"blocks": len(blocks), "endpoints": {}}
   for endpoint in ENDPOINTS:
-    ratios = [block["on"][endpoint] / block["off"][endpoint]
-              for block in blocks
-              if block["off"][endpoint] > 0 and block["on"][endpoint] > 0]
+    ratios = [
+      block["on"][endpoint] / block["off"][endpoint]
+      for block in blocks
+      if block["off"][endpoint] > 0 and block["on"][endpoint] > 0
+    ]
     if endpoint in LOWER_IS_BETTER:
       reverse = False
     else:
@@ -135,24 +146,32 @@ def compare_blocks(blocks: list[dict]) -> dict:
     # latency/wall ratio stays under 1.03, and the whole interval for a
     # throughput ratio stays above 0.97. Gating on the favourable bound would
     # accept an arm whose interval straddles the threshold.
-    entry["passes_non_inferiority"] = (high < NON_INFERIOR_BOUND if not reverse
-                                       else low > THROUGHPUT_BOUND)
+    entry["passes_non_inferiority"] = (
+      high < NON_INFERIOR_BOUND if not reverse else low > THROUGHPUT_BOUND
+    )
     # A claim of improvement is stronger than non-inferiority: the whole interval
     # must be on the better side of parity.
-    entry["improves"] = (high < 1.0 if not reverse else low > 1.0)
+    entry["improves"] = high < 1.0 if not reverse else low > 1.0
     report["endpoints"][endpoint] = entry
   return report
 
 
 def main() -> int:
-  parser = argparse.ArgumentParser(description=__doc__,
-                                   formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
   parser.add_argument("--group", required=True)
   parser.add_argument("--dir", required=True)
-  parser.add_argument("--positive-group", default=None,
-                      help="group where a positive hit-rate/ latency gain must be shown")
-  parser.add_argument("--target", default="",
-                      help="comma separated endpoints whose CI must be fully better than parity")
+  parser.add_argument(
+    "--positive-group",
+    default=None,
+    help="group where a positive hit-rate/ latency gain must be shown",
+  )
+  parser.add_argument(
+    "--target",
+    default="",
+    help="comma separated endpoints whose CI must be fully better than parity",
+  )
   parser.add_argument("--out", default=None)
   args = parser.parse_args()
   args_target = tuple(name.strip() for name in args.target.split(",") if name.strip())
@@ -189,22 +208,40 @@ def main() -> int:
     off_complete = [b["off"]["completions"] for b in blocks]
     on_complete = [b["on"]["completions"] for b in blocks]
     report["completions"] = {
-      "baseline": off_complete, "candidate": on_complete,
+      "baseline": off_complete,
+      "candidate": on_complete,
       "not_worse": all(on >= off for off, on in zip(off_complete, on_complete)),
     }
     hits = [b["on"]["hit_rate"] - b["off"]["hit_rate"] for b in blocks]
     low, high = bootstrap_ci(hits)
     report["joint_hit_rate_delta"] = {
-      "median": statistics.median(hits), "ci_low": low, "ci_high": high,
+      "median": statistics.median(hits),
+      "ci_low": low,
+      "ci_high": high,
       "positive": low > 0,
     }
     tier_activity = [
-      {arm: {key: block["tier"][arm].get(key) for key in
-             ("backups", "restores", "d2h_bytes", "h2d_bytes", "copy_ms", "pressure_rejects",
-              "overshoots", "used_bytes", "capacity_bytes")}
-       for arm in ("off", "on")} for block in blocks
+      {
+        arm: {
+          key: block["tier"][arm].get(key)
+          for key in (
+            "backups",
+            "restores",
+            "d2h_bytes",
+            "h2d_bytes",
+            "copy_ms",
+            "pressure_rejects",
+            "overshoots",
+            "used_bytes",
+            "capacity_bytes",
+          )
+        }
+        for arm in ("off", "on")
+      }
+      for block in blocks
     ]
     report["tier_activity_first_block"] = tier_activity[0] if tier_activity else {}
+
     # An arm that enabled the tier but moved nothing proves nothing; an arm that
     # never enabled the tier (a control, or the baseline) is neither idle nor
     # active, so only enabled arms count here.
@@ -215,15 +252,17 @@ def main() -> int:
     def moved_bytes(block):
       tier = block["tier"]["on"]
       return int(tier.get("d2h_bytes") or 0) + int(tier.get("h2d_bytes") or 0)
+
     report["tier_moved_bytes"] = [moved_bytes(block) for block in blocks]
     report["tier_idle_arms"] = sum(
-      1 for block in blocks
-      if block["tier"]["on"].get("enabled") and moved_bytes(block) == 0)
+      1 for block in blocks if block["tier"]["on"].get("enabled") and moved_bytes(block) == 0
+    )
   gates = {
     "token_identity": report["token_identity"]["identical"],
     "non_inferiority": all(
       entry.get("passes_non_inferiority", False)
-      for entry in report["endpoints"].values() if entry.get("n")
+      for entry in report["endpoints"].values()
+      if entry.get("n")
     ),
     "completions_not_worse": report.get("completions", {}).get("not_worse", False),
   }
@@ -231,9 +270,10 @@ def main() -> int:
   # only applicable when the candidate arm actually enabled the tier; a
   # non-tier comparison (e.g. a warmup A/B) must not inherit it.
   if any(block["tier"]["on"].get("enabled") for block in blocks):
-    gates["tier_actually_worked"] = (
-      report.get("tier_idle_arms", 1) == 0
-      and any(moved_bytes(block) for block in blocks))
+    gates["tier_actually_worked"] = report.get("tier_idle_arms", 1) == 0 and any(
+      moved_bytes(block) for block in blocks
+    )
+
   # The hybrid host *checkpoint* tier is a separate protocol (no KV host pages),
   # so it needs its own activity gate: an arm that asked for 16 pinned
   # checkpoints and never spilled nor restored one has proven nothing. Its
@@ -251,24 +291,34 @@ def main() -> int:
   # never runs a shadow has to fail, not be skipped.
   materialize_asked = any(
     int((arm.get("environment") or {}).get("MINIINFER_HYBRID_MATERIALIZE_PAGES", "0") or 0) > 0
-    for arm in manifest["arms"] if arm.get("arm") == "on" and not arm.get("error"))
+    for arm in manifest["arms"]
+    if arm.get("arm") == "on" and not arm.get("error")
+  )
   if materialize_asked:
-    shadows = [int((block["tier"]["on"].get("materialize") or {}).get("submitted", 0) or 0)
-               for block in blocks]
+    shadows = [
+      int((block["tier"]["on"].get("materialize") or {}).get("submitted", 0) or 0)
+      for block in blocks
+    ]
     report["materialize_activity"] = {
       "blocks_with_a_shadow": sum(1 for count in shadows if count),
       "median_tokens": statistics.median(
-        [(block["tier"]["on"].get("materialize") or {}).get("tokens", 0) for block in blocks]),
+        [(block["tier"]["on"].get("materialize") or {}).get("tokens", 0) for block in blocks]
+      ),
     }
-    gates["materialize_actually_worked"] = report["materialize_activity"]["blocks_with_a_shadow"] > 0
+    gates["materialize_actually_worked"] = (
+      report["materialize_activity"]["blocks_with_a_shadow"] > 0
+    )
 
   host_state_arms = [block for block in blocks if host_slots(block) > 0]
   if host_state_arms:
+
     def moved(block):
       counters = block["tier"]["on"].get("host_state") or {}
       native = block["tier"]["on"].get("host_state_native") or [0]
       return bool((counters.get("spills") or counters.get("restores")) and native[1])
+
     report["host_state_arms"] = len(host_state_arms)
+
     # Attribution for the hybrid checkpoint tier: what it moved, and whether
     # that bought back prefill the baseline had to recompute. A tier that moved
     # bytes *and* left `recomputed_tokens` unchanged is paying for nothing.
@@ -283,35 +333,40 @@ def main() -> int:
 
     report["host_state_effect"] = {
       "hit_rate": {"off": median_of("off", "hit_rate"), "on": median_of("on", "hit_rate")},
-      "recomputed_tokens": {"off": median_of("off", "recomputed_tokens"),
-                            "on": median_of("on", "recomputed_tokens")},
-      "extend_tokens": {"off": median_of("off", "extend_tokens"),
-                        "on": median_of("on", "extend_tokens")},
+      "recomputed_tokens": {
+        "off": median_of("off", "recomputed_tokens"),
+        "on": median_of("on", "recomputed_tokens"),
+      },
+      "extend_tokens": {
+        "off": median_of("off", "extend_tokens"),
+        "on": median_of("on", "extend_tokens"),
+      },
       "spills": state_counter("spills"),
       "restores": state_counter("restores"),
       "h2d_bytes": state_counter("h2d_bytes"),
       "d2h_bytes": state_counter("d2h_bytes"),
     }
     report["host_state_activity_first_block"] = host_state_arms[0]["tier"]["on"].get("host_state")
-    gates["host_state_actually_worked"] = (
-      all(moved(block) for block in host_state_arms)
-      and all((block["tier"]["on"].get("host_state_native") or [0])[1]
-              for block in host_state_arms))
+    gates["host_state_actually_worked"] = all(moved(block) for block in host_state_arms) and all(
+      (block["tier"]["on"].get("host_state_native") or [0])[1] for block in host_state_arms
+    )
   if args.positive_group:
     gates["positive_gain"] = report["joint_hit_rate_delta"]["positive"]
   if args_target:
     # Improvement is claimed only for the endpoint(s) the run pre-declared; the
     # choice stays with the caller (`--target`), not with the report writer.
     gates["target_improved"] = all(
-      report["endpoints"].get(name, {}).get("improves", False) for name in args_target)
+      report["endpoints"].get(name, {}).get("improves", False) for name in args_target
+    )
   report["gates"] = gates
   text = json.dumps(report, indent=1)
   if args.out:
     Path(args.out).write_text(text)
   print(text)
   failed = [name for name, passed in gates.items() if not passed]
-  print("[verdict] " + ("all declared gates pass" if not failed
-                        else "FAILED: " + ", ".join(failed)))
+  print(
+    "[verdict] " + ("all declared gates pass" if not failed else "FAILED: " + ", ".join(failed))
+  )
   # A failing gate must be visible to a caller: the preflight stays closed until
   # every declared gate passes, so the analysis has to be able to say "no".
   return 1 if failed else 0

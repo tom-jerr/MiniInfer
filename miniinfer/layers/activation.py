@@ -173,9 +173,7 @@ def get_activation(name: str) -> Callable:
   """
   if name not in ACTIVATION_IMPLEMENTATIONS:
     available = ", ".join(ACTIVATION_IMPLEMENTATIONS.keys())
-    raise ValueError(
-      f"Unknown activation implementation: '{name}'. " f"Available options: {available}"
-    )
+    raise ValueError(f"Unknown activation implementation: '{name}'. Available options: {available}")
   return ACTIVATION_IMPLEMENTATIONS[name]
 
 

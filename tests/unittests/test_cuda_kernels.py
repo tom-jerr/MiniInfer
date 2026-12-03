@@ -183,14 +183,17 @@ def test_store_kv_cache_uses_the_cute_row_instantiations(dtype, row_elems):
 # GEMM: rows up to ``gemv_max_rows`` take the streaming GEMV, the rest the
 # CUTLASS collective; both must agree with cuBLAS for residue and bucket shapes.
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("shape", [
-  (1, 1024, 1024),   # batch 1: single row accumulator
-  (3, 1032, 1024),   # residue N, odd rows
-  (16, 1024, 1024),  # full decode batch
-  (33, 4096, 1024),  # just past the GEMV buckets
-  (65, 1024, 1032),  # residue K, first tensor-core tile
-  (129, 2048, 1024), # residue M tile
-])
+@pytest.mark.parametrize(
+  "shape",
+  [
+    (1, 1024, 1024),  # batch 1: single row accumulator
+    (3, 1032, 1024),  # residue N, odd rows
+    (16, 1024, 1024),  # full decode batch
+    (33, 4096, 1024),  # just past the GEMV buckets
+    (65, 1024, 1032),  # residue K, first tensor-core tile
+    (129, 2048, 1024),  # residue M tile
+  ],
+)
 def test_gemm_matches_cublas(dtype, shape):
   m, n, k = shape
   torch.manual_seed(0)
@@ -200,8 +203,12 @@ def test_gemm_matches_cublas(dtype, shape):
 
   for gemv_max_rows in (64, 0):  # GEMV path, then tensor-core path
     out = ops.gemm(x, weight, gemv_max_rows=gemv_max_rows)
-    torch.testing.assert_close(out, reference, rtol=2e-2 if dtype == torch.bfloat16 else 2e-3,
-                               atol=2e-2 if dtype == torch.bfloat16 else 2e-3)
+    torch.testing.assert_close(
+      out,
+      reference,
+      rtol=2e-2 if dtype == torch.bfloat16 else 2e-3,
+      atol=2e-2 if dtype == torch.bfloat16 else 2e-3,
+    )
 
 
 def test_gemm_rejects_unaligned_reduction():
@@ -260,17 +267,19 @@ def test_linear_flattens_higher_rank_input(monkeypatch):
   torch.testing.assert_close(out, x @ weight.t())
 
 
-
 # W8A16: int8 weights + per-channel scales against a dequantize-then-matmul
 # reference, so the only error left is fp16 rounding plus accumulation order.
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("shape", [
-  (1, 1024, 1024),
-  (16, 4096, 1024),
-  (17, 1032, 1040),   # residue N, K a multiple of 16
-  (65, 1024, 1024),   # more rows than one row block
-  (129, 2048, 1024),
-])
+@pytest.mark.parametrize(
+  "shape",
+  [
+    (1, 1024, 1024),
+    (16, 4096, 1024),
+    (17, 1032, 1040),  # residue N, K a multiple of 16
+    (65, 1024, 1024),  # more rows than one row block
+    (129, 2048, 1024),
+  ],
+)
 def test_gemm_int8_matches_dequantized_reference(dtype, shape):
   m, n, k = shape
   torch.manual_seed(0)
@@ -324,7 +333,7 @@ def _int8_kv_case(dtype, requests, kv_heads, group, head_dim, page_size, seq_len
   cursor = 0
   for b, length in enumerate(seq_lens):
     need = -(-length // page_size)
-    table[b, :need] = pool[cursor:cursor + need]
+    table[b, :need] = pool[cursor : cursor + need]
     cursor += need
   lens = torch.tensor(seq_lens, device="cuda", dtype=torch.int32)
 
@@ -336,7 +345,9 @@ def _int8_kv_case(dtype, requests, kv_heads, group, head_dim, page_size, seq_len
   pairs = [(b, t) for b, length in enumerate(seq_lens) for t in range(length)]
   indices = torch.tensor(
     [int(table[b, t // page_size]) * page_size + t % page_size for b, t in pairs],
-    device="cuda", dtype=torch.int32)
+    device="cuda",
+    dtype=torch.int32,
+  )
   key = torch.stack([dense_k[b, t] for b, t in pairs]).to(dtype)
   value = torch.stack([dense_v[b, t] for b, t in pairs]).to(dtype)
   return q, dense_k, dense_v, key, value, table, lens, indices, slots
@@ -390,12 +401,15 @@ def _int8_caches(slots, kv_heads, head_dim, indices, key, value):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("shape", [
-  (1, 8, 128),
-  (17, 3, 128),
-  (5, 2, 64),
-  (7, 2, 65),   # head_dim outside the 16-byte vector width: scalar fallback
-])
+@pytest.mark.parametrize(
+  "shape",
+  [
+    (1, 8, 128),
+    (17, 3, 128),
+    (5, 2, 64),
+    (7, 2, 65),  # head_dim outside the 16-byte vector width: scalar fallback
+  ],
+)
 def test_store_kv_cache_int8_matches_the_reference(dtype, index_dtype, shape):
   """Each (slot, head) row gets its own absmax scale and a clamped int8 payload."""
   tokens, heads, head_dim = shape
@@ -470,24 +484,24 @@ def test_store_kv_cache_int8_rejects_the_wrong_dtypes():
   with pytest.raises(ValueError):
     ops.store_kv_cache_int8(fp16_cache, k_scales, int8_cache, v_scales, indices, key, value)
   with pytest.raises(ValueError):
-    ops.store_kv_cache_int8(int8_cache, k_scales.to(torch.float16), int8_cache, v_scales,
-                            indices, key, value)
+    ops.store_kv_cache_int8(
+      int8_cache, k_scales.to(torch.float16), int8_cache, v_scales, indices, key, value
+    )
   with pytest.raises(ValueError):
-    ops.store_kv_cache_int8(int8_cache, k_scales, int8_cache, v_scales, indices, key,
-                            value.float())
+    ops.store_kv_cache_int8(int8_cache, k_scales, int8_cache, v_scales, indices, key, value.float())
 
 
 # (requests, kv_heads, group, head_dim, page_size, seq_lens)
 ATTENTION_INT8_CASES = [
   (3, 8, 2, 128, 16, [200, 33, 15]),  # several pages / half page / sub page
-  (2, 8, 2, 128, 16, [64, 17]),       # exact page multiple, odd tail
-  (2, 4, 4, 128, 16, [40, 9]),        # GQA group of four
-  (2, 8, 1, 128, 16, [33, 1]),        # MHA
+  (2, 8, 2, 128, 16, [64, 17]),  # exact page multiple, odd tail
+  (2, 4, 4, 128, 16, [40, 9]),  # GQA group of four
+  (2, 8, 1, 128, 16, [33, 1]),  # MHA
   (2, 8, 2, 64, 16, [70, 8]),
   (1, 2, 2, 256, 16, [50]),
-  (2, 2, 1, 128, 8, [20, 5]),         # page smaller than the KV tile
-  (2, 2, 2, 128, 32, [70, 33]),       # page larger than the KV tile
-  (2, 2, 2, 128, 16, [1, 0]),         # single token and an empty request
+  (2, 2, 1, 128, 8, [20, 5]),  # page smaller than the KV tile
+  (2, 2, 2, 128, 32, [70, 33]),  # page larger than the KV tile
+  (2, 2, 2, 128, 16, [1, 0]),  # single token and an empty request
 ]
 
 
@@ -497,12 +511,15 @@ def test_attention_kv_int8_matches_the_dequantized_reference(dtype, config):
   """Decode attention over the int8 cache equals fp32 attention over its dequantized view."""
   requests, kv_heads, group, head_dim, page_size, seq_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
 
-  out = ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                              page_size=page_size)
+  out = ops.attention_kv_int8(
+    q, k_cache, v_cache, k_scales, v_scales, table, lens, page_size=page_size
+  )
   kd, vd = _dequantize_cache(dense_k, dense_v, seq_lens, dtype)
   want = _paged_attention_reference(q, kd, vd, seq_lens, kv_heads, group)
 
@@ -517,10 +534,12 @@ def test_attention_kv_int8_masks_the_last_page_rows():
   dtype = torch.float16
   requests, kv_heads, group, head_dim, page_size, seq_lens = 2, 2, 1, 128, 16, [20, 4]
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
   clean = _int8_caches(slots, kv_heads, head_dim, indices, key, value)
-  baseline = ops.attention_kv_int8(q, clean[0], clean[2], clean[1], clean[3], table, lens,
-                                   page_size=page_size)
+  baseline = ops.attention_kv_int8(
+    q, clean[0], clean[2], clean[1], clean[3], table, lens, page_size=page_size
+  )
 
   # Trash every slot from slot 16 on, then re-store only the valid rows: the
   # unused rows of the last page now hold different bytes and NaN scales.
@@ -534,8 +553,9 @@ def test_attention_kv_int8_masks_the_last_page_rows():
   dirty[1][indices.long()] = clean[1][indices.long()]
   dirty[3][indices.long()] = clean[3][indices.long()]
 
-  out = ops.attention_kv_int8(q, dirty[0], dirty[2], dirty[1], dirty[3], table, lens,
-                              page_size=page_size)
+  out = ops.attention_kv_int8(
+    q, dirty[0], dirty[2], dirty[1], dirty[3], table, lens, page_size=page_size
+  )
   assert torch.isfinite(out).all()
   torch.testing.assert_close(out, baseline, rtol=0, atol=0)
 
@@ -550,29 +570,37 @@ def test_attention_kv_int8_quantization_loss_stays_small():
   dtype = torch.float16
   requests, kv_heads, group, head_dim, page_size, seq_lens = 2, 8, 2, 128, 16, [512, 129]
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
-  out = ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                              page_size=page_size)
-  want = _paged_attention_reference(q, dense_k.to(dtype), dense_v.to(dtype), seq_lens, kv_heads,
-                                    group)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
+  out = ops.attention_kv_int8(
+    q, k_cache, v_cache, k_scales, v_scales, table, lens, page_size=page_size
+  )
+  want = _paged_attention_reference(
+    q, dense_k.to(dtype), dense_v.to(dtype), seq_lens, kv_heads, group
+  )
   error = (out.float() - want).abs()
   row_scale = want.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
   assert (error / row_scale).max() < 3e-2, (error / row_scale).max().item()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("config", [
-  (3, 8, 2, 128, 16, [200, 33, 15]),
-  (2, 4, 4, 128, 16, [40, 9]),
-  (2, 2, 2, 128, 8, [20, 5]),
-])
+@pytest.mark.parametrize(
+  "config",
+  [
+    (3, 8, 2, 128, 16, [200, 33, 15]),
+    (2, 4, 4, 128, 16, [40, 9]),
+    (2, 2, 2, 128, 8, [20, 5]),
+  ],
+)
 def test_attention_kv_f16_matches_the_reference(dtype, config):
   """The 16-bit cache control kernel (used for the bandwidth A/B) is exact too."""
   requests, kv_heads, group, head_dim, page_size, seq_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
   k_cache = torch.full((slots, kv_heads, head_dim), float("nan"), device="cuda", dtype=dtype)
   v_cache = torch.full_like(k_cache, float("nan"))
   k_cache[indices.long()] = key
@@ -601,44 +629,63 @@ def test_attention_kv_int8_accepts_row_strided_queries():
   dtype = torch.float16
   requests, kv_heads, group, head_dim, page_size, seq_lens = 2, 2, 2, 128, 16, [20, 37]
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
   caches = _int8_caches(slots, kv_heads, head_dim, indices, key, value)
 
-  compact = ops.attention_kv_int8(q, caches[0], caches[2], caches[1], caches[3], table, lens,
-                                  page_size=page_size)
+  compact = ops.attention_kv_int8(
+    q, caches[0], caches[2], caches[1], caches[3], table, lens, page_size=page_size
+  )
   strided = _row_strided_q(q)
   assert strided.stride(0) == 3 * q.shape[1] * head_dim and strided.is_contiguous() is False
-  out = ops.attention_kv_int8(strided, caches[0], caches[2], caches[1], caches[3], table, lens,
-                              page_size=page_size)
+  out = ops.attention_kv_int8(
+    strided, caches[0], caches[2], caches[1], caches[3], table, lens, page_size=page_size
+  )
   assert out.is_contiguous()
   torch.testing.assert_close(out, compact, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16])
-@pytest.mark.parametrize("config", [
-  (2, 8, 2, 128, 16, [512, 129]),
-  (1, 8, 2, 128, 16, [1000]),
-  (2, 4, 4, 128, 16, [70, 33]),
-  (1, 2, 1, 64, 16, [150]),    # splits exceed the tile count
-])
+@pytest.mark.parametrize(
+  "config",
+  [
+    (2, 8, 2, 128, 16, [512, 129]),
+    (1, 8, 2, 128, 16, [1000]),
+    (2, 4, 4, 128, 16, [70, 33]),
+    (1, 2, 1, 64, 16, [150]),  # splits exceed the tile count
+  ],
+)
 def test_attention_kv_int8_sequence_splits_match_the_unsplit_kernel(dtype, config):
   """Splitting the sequence and merging the states must not change the result."""
   requests, kv_heads, group, head_dim, page_size, seq_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots = _int8_kv_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
-  reference = ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                                    page_size=page_size, splits=1)
+    dtype, requests, kv_heads, group, head_dim, page_size, seq_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
+  reference = ops.attention_kv_int8(
+    q, k_cache, v_cache, k_scales, v_scales, table, lens, page_size=page_size, splits=1
+  )
   for splits in (2, 3, 4, 8, 16):
-    out = ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                                page_size=page_size, splits=splits)
+    out = ops.attention_kv_int8(
+      q, k_cache, v_cache, k_scales, v_scales, table, lens, page_size=page_size, splits=splits
+    )
     torch.testing.assert_close(out.float(), reference.float(), rtol=2e-3, atol=2e-3)
   # an undersized caller-supplied workspace is rejected rather than overrun
   with pytest.raises(ValueError):
-    ops.attention_kv_int8(q, k_cache, v_cache, k_scales, v_scales, table, lens,
-                          page_size=page_size, splits=8,
-                          workspace=torch.empty(4, device="cuda", dtype=torch.float32))
+    ops.attention_kv_int8(
+      q,
+      k_cache,
+      v_cache,
+      k_scales,
+      v_scales,
+      table,
+      lens,
+      page_size=page_size,
+      splits=8,
+      workspace=torch.empty(4, device="cuda", dtype=torch.float32),
+    )
 
 
 def test_attention_kv_int8_rejects_bad_arguments():
@@ -651,24 +698,36 @@ def test_attention_kv_int8_rejects_bad_arguments():
   scales = torch.ones(slots, kv_heads, device="cuda", dtype=torch.float32)
 
   with pytest.raises(ValueError):  # int64 page table
-    ops.attention_kv_int8(q, int8_cache, int8_cache, scales, scales, table.long(), lens,
-                          page_size=page_size)
+    ops.attention_kv_int8(
+      q, int8_cache, int8_cache, scales, scales, table.long(), lens, page_size=page_size
+    )
   with pytest.raises(ValueError):  # int64 seq_lens
-    ops.attention_kv_int8(q, int8_cache, int8_cache, scales, scales, table, lens.long(),
-                          page_size=page_size)
+    ops.attention_kv_int8(
+      q, int8_cache, int8_cache, scales, scales, table, lens.long(), page_size=page_size
+    )
   with pytest.raises(ValueError):  # fp16 cache
-    ops.attention_kv_int8(q, int8_cache.to(torch.float16), int8_cache, scales, scales, table,
-                          lens, page_size=page_size)
+    ops.attention_kv_int8(
+      q, int8_cache.to(torch.float16), int8_cache, scales, scales, table, lens, page_size=page_size
+    )
   with pytest.raises(ValueError):  # q_heads not a multiple of kv_heads
-    ops.attention_kv_int8(q[:, :3], int8_cache, int8_cache, scales, scales, table, lens,
-                          page_size=page_size)
+    ops.attention_kv_int8(
+      q[:, :3], int8_cache, int8_cache, scales, scales, table, lens, page_size=page_size
+    )
   with pytest.raises(ValueError):  # unsupported head_dim
-    ops.attention_kv_int8(torch.randn(requests, q_heads, 96, device="cuda", dtype=torch.float16),
-                          int8_cache, int8_cache, scales, scales, table, lens,
-                          page_size=page_size)
+    ops.attention_kv_int8(
+      torch.randn(requests, q_heads, 96, device="cuda", dtype=torch.float16),
+      int8_cache,
+      int8_cache,
+      scales,
+      scales,
+      table,
+      lens,
+      page_size=page_size,
+    )
   with pytest.raises(ValueError):  # non-int32 scales
-    ops.attention_kv_int8(q, int8_cache, int8_cache, scales.half(), scales, table, lens,
-                          page_size=page_size)
+    ops.attention_kv_int8(
+      q, int8_cache, int8_cache, scales.half(), scales, table, lens, page_size=page_size
+    )
 
 
 # ============== int8 KV cache: paged causal *extend* attention ==============
@@ -683,8 +742,7 @@ def test_attention_kv_int8_rejects_bad_arguments():
 # the reserved page 0 is therefore visible instead of silently plausible.
 
 
-def _int8_extend_case(dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens,
-                      q_lens):
+def _int8_extend_case(dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens):
   """Dense K/V with a prefix per request, the packed query rows and the page table."""
   torch.manual_seed(0)
   q_heads = kv_heads * group
@@ -696,7 +754,7 @@ def _int8_extend_case(dtype, requests, kv_heads, group, head_dim, page_size, pre
   cursor = 0
   for b, length in enumerate(seq_lens):
     need = -(-length // page_size)
-    table[b, :need] = pool[cursor:cursor + need]
+    table[b, :need] = pool[cursor : cursor + need]
     cursor += need
   lens = torch.tensor(seq_lens, device="cuda", dtype=torch.int32)
 
@@ -708,7 +766,9 @@ def _int8_extend_case(dtype, requests, kv_heads, group, head_dim, page_size, pre
   pairs = [(b, t) for b, length in enumerate(seq_lens) for t in range(length)]
   indices = torch.tensor(
     [int(table[b, t // page_size]) * page_size + t % page_size for b, t in pairs],
-    device="cuda", dtype=torch.int32)
+    device="cuda",
+    dtype=torch.int32,
+  )
   key = torch.stack([dense_k[b, t] for b, t in pairs]).to(dtype)
   value = torch.stack([dense_v[b, t] for b, t in pairs]).to(dtype)
   ends = torch.tensor(q_lens, device="cuda", dtype=torch.int32).cumsum(0).to(torch.int32)
@@ -716,8 +776,9 @@ def _int8_extend_case(dtype, requests, kv_heads, group, head_dim, page_size, pre
   return q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr
 
 
-def _extend_attention_reference(q, dense_k, dense_v, prefix_lens, q_lens, kv_heads, group,
-                                scale=None):
+def _extend_attention_reference(
+  q, dense_k, dense_v, prefix_lens, q_lens, kv_heads, group, scale=None
+):
   """fp32 causal GQA attention: request b's row j sees the KV rows [0, prefix_b + j]."""
   total_q, q_heads, head_dim = q.shape
   scale = float(head_dim) ** -0.5 if scale is None else scale
@@ -732,9 +793,9 @@ def _extend_attention_reference(q, dense_k, dense_v, prefix_lens, q_lens, kv_hea
     positions = prefix + torch.arange(q_len, device="cuda")
     visible = torch.arange(length, device="cuda")[None, :] <= positions[:, None]
     for h in range(q_heads):
-      scores = (q[cursor:cursor + q_len, h].float() @ k[h // group].t()) * scale
+      scores = (q[cursor : cursor + q_len, h].float() @ k[h // group].t()) * scale
       scores = scores.masked_fill(~visible, float("-inf"))
-      out[cursor:cursor + q_len, h] = torch.softmax(scores, dim=-1) @ v[h // group]
+      out[cursor : cursor + q_len, h] = torch.softmax(scores, dim=-1) @ v[h // group]
     cursor += q_len
   return out
 
@@ -743,31 +804,33 @@ def _extend_int8_case(dtype, config):
   """Kernel output, the queries and the dequantized-cache causal reference."""
   requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr = _int8_extend_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
-  out = ops.attention_kv_int8_extend(q, k_cache, v_cache, k_scales, v_scales, indptr, table,
-                                     lens, page_size=page_size)
-  kd, vd = _dequantize_cache(dense_k, dense_v,
-                             [p + n for p, n in zip(prefix_lens, q_lens)], dtype)
+    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
+  out = ops.attention_kv_int8_extend(
+    q, k_cache, v_cache, k_scales, v_scales, indptr, table, lens, page_size=page_size
+  )
+  kd, vd = _dequantize_cache(dense_k, dense_v, [p + n for p, n in zip(prefix_lens, q_lens)], dtype)
   want = _extend_attention_reference(q, kd, vd, prefix_lens, q_lens, kv_heads, group)
   return q, out, want
 
 
 # requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
 EXTEND_INT8_CASES = [
-  (3, 2, 4, 128, 16, [64, 0, 33], [12, 8, 5]),     # mixed prefixes; row windows straddle
-  (2, 2, 2, 128, 16, [0, 200], [9, 3]),            # no prefix / several pages
-  (2, 8, 1, 128, 16, [17, 5], [1, 20]),            # MHA, plus a single-row request
-  (1, 2, 2, 128, 16, [1024], [1024]),              # long causal triangle, many tiles
+  (3, 2, 4, 128, 16, [64, 0, 33], [12, 8, 5]),  # mixed prefixes; row windows straddle
+  (2, 2, 2, 128, 16, [0, 200], [9, 3]),  # no prefix / several pages
+  (2, 8, 1, 128, 16, [17, 5], [1, 20]),  # MHA, plus a single-row request
+  (1, 2, 2, 128, 16, [1024], [1024]),  # long causal triangle, many tiles
   (4, 2, 2, 128, 16, [0, 0, 0, 0], [1, 1, 1, 1]),  # decode-shaped: one row per request
-  (2, 2, 1, 64, 16, [35, 6], [4, 17]),             # head_dim 64
-  (1, 2, 2, 256, 16, [50], [6]),                   # head_dim 256
-  (2, 2, 2, 128, 8, [20, 5], [3, 9]),              # page smaller than the KV tile
-  (2, 2, 2, 128, 32, [70, 33], [5, 2]),            # page larger than the KV tile
-  (3, 2, 8, 128, 16, [9, 0, 40], [2, 3, 1]),       # GQA group of eight (per-head fallback)
-  (2, 2, 3, 128, 16, [12, 4], [3, 7]),             # GQA group of three (per-head fallback)
-  (3, 2, 2, 128, 16, [0, 30, 5], [4, 0, 2]),       # an empty request between two rows
+  (2, 2, 1, 64, 16, [35, 6], [4, 17]),  # head_dim 64
+  (1, 2, 2, 256, 16, [50], [6]),  # head_dim 256
+  (2, 2, 2, 128, 8, [20, 5], [3, 9]),  # page smaller than the KV tile
+  (2, 2, 2, 128, 32, [70, 33], [5, 2]),  # page larger than the KV tile
+  (3, 2, 8, 128, 16, [9, 0, 40], [2, 3, 1]),  # GQA group of eight (per-head fallback)
+  (2, 2, 3, 128, 16, [12, 4], [3, 7]),  # GQA group of three (per-head fallback)
+  (3, 2, 2, 128, 16, [0, 30, 5], [4, 0, 2]),  # an empty request between two rows
 ]
 
 
@@ -778,7 +841,9 @@ def test_attention_kv_int8_extend_matches_the_causal_reference(dtype, config):
   q, out, want = _extend_int8_case(dtype, config)
 
   assert out.shape == q.shape and out.dtype == q.dtype
-  assert torch.isfinite(out).all(), "read a poisoned slot (page 0, a stale page or past the diagonal)"
+  assert torch.isfinite(out).all(), (
+    "read a poisoned slot (page 0, a stale page or past the diagonal)"
+  )
   error = (out.float() - want).abs().max().item()
   tolerance = 1e-2 if dtype == torch.bfloat16 else 2e-3
   assert error < tolerance, error
@@ -790,22 +855,33 @@ def test_attention_kv_int8_extend_respects_the_softmax_scale(dtype):
   config = (2, 2, 4, 128, 16, [24, 0], [7, 3])
   requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr = _int8_extend_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
+    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
   scale = 0.25
-  out = ops.attention_kv_int8_extend(q, k_cache, v_cache, k_scales, v_scales, indptr, table,
-                                     lens, page_size=page_size, softmax_scale=scale)
-  kd, vd = _dequantize_cache(dense_k, dense_v,
-                             [p + n for p, n in zip(prefix_lens, q_lens)], dtype)
-  want = _extend_attention_reference(q, kd, vd, prefix_lens, q_lens, kv_heads, group,
-                                     scale=scale)
+  out = ops.attention_kv_int8_extend(
+    q,
+    k_cache,
+    v_cache,
+    k_scales,
+    v_scales,
+    indptr,
+    table,
+    lens,
+    page_size=page_size,
+    softmax_scale=scale,
+  )
+  kd, vd = _dequantize_cache(dense_k, dense_v, [p + n for p, n in zip(prefix_lens, q_lens)], dtype)
+  want = _extend_attention_reference(q, kd, vd, prefix_lens, q_lens, kv_heads, group, scale=scale)
 
   assert torch.isfinite(out).all()
   assert (out.float() - want).abs().max().item() < (1e-2 if dtype == torch.bfloat16 else 2e-3)
   # the scale is not ignored: a different scale changes the result
-  default = ops.attention_kv_int8_extend(q, k_cache, v_cache, k_scales, v_scales, indptr, table,
-                                         lens, page_size=page_size)
+  default = ops.attention_kv_int8_extend(
+    q, k_cache, v_cache, k_scales, v_scales, indptr, table, lens, page_size=page_size
+  )
   assert (default.float() - want).abs().max().item() > 5e-3
 
 
@@ -815,15 +891,18 @@ def test_attention_kv_int8_extend_accepts_row_strided_queries():
   config = (2, 2, 2, 128, 16, [32, 0], [5, 3])
   requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr = _int8_extend_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens)
+    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
+  )
   caches = _int8_caches(slots, kv_heads, head_dim, indices, key, value)
 
-  compact = ops.attention_kv_int8_extend(q, caches[0], caches[2], caches[1], caches[3], indptr,
-                                         table, lens, page_size=page_size)
+  compact = ops.attention_kv_int8_extend(
+    q, caches[0], caches[2], caches[1], caches[3], indptr, table, lens, page_size=page_size
+  )
   strided = _row_strided_q(q)
   assert strided.stride(0) == 3 * q.shape[1] * head_dim
-  out = ops.attention_kv_int8_extend(strided, caches[0], caches[2], caches[1], caches[3], indptr,
-                                     table, lens, page_size=page_size)
+  out = ops.attention_kv_int8_extend(
+    strided, caches[0], caches[2], caches[1], caches[3], indptr, table, lens, page_size=page_size
+  )
   assert out.is_contiguous()
   torch.testing.assert_close(out, compact, rtol=0, atol=0)
 
@@ -839,10 +918,12 @@ def test_attention_kv_int8_extend_only_reads_its_own_pages():
   config = (2, 2, 2, 128, 16, [20, 4], [6, 3])
   requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens = config
   q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr = _int8_extend_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens)
+    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
+  )
   clean = _int8_caches(slots, kv_heads, head_dim, indices, key, value)
-  baseline = ops.attention_kv_int8_extend(q, clean[0], clean[2], clean[1], clean[3], indptr,
-                                          table, lens, page_size=page_size)
+  baseline = ops.attention_kv_int8_extend(
+    q, clean[0], clean[2], clean[1], clean[3], indptr, table, lens, page_size=page_size
+  )
 
   dirty = _int8_caches(slots, kv_heads, head_dim, indices, key, value)
   dirty[0][page_size:] = -1
@@ -854,8 +935,9 @@ def test_attention_kv_int8_extend_only_reads_its_own_pages():
   dirty[1][indices.long()] = clean[1][indices.long()]
   dirty[3][indices.long()] = clean[3][indices.long()]
 
-  out = ops.attention_kv_int8_extend(q, dirty[0], dirty[2], dirty[1], dirty[3], indptr, table,
-                                     lens, page_size=page_size)
+  out = ops.attention_kv_int8_extend(
+    q, dirty[0], dirty[2], dirty[1], dirty[3], indptr, table, lens, page_size=page_size
+  )
   assert torch.isfinite(out).all()
   torch.testing.assert_close(out, baseline, rtol=0, atol=0)
 
@@ -869,8 +951,7 @@ def test_attention_kv_int8_extend_accepts_an_empty_batch():
   lens = torch.empty(0, device="cuda", dtype=torch.int32)
   indptr = torch.zeros(1, device="cuda", dtype=torch.int32)
 
-  out = ops.attention_kv_int8_extend(q, int8_cache, int8_cache, scales, scales, indptr, table,
-                                     lens)
+  out = ops.attention_kv_int8_extend(q, int8_cache, int8_cache, scales, scales, indptr, table, lens)
 
   assert out.shape == q.shape and out.dtype == q.dtype
 
@@ -887,27 +968,41 @@ def test_attention_kv_int8_extend_rejects_bad_arguments():
   call = ops.attention_kv_int8_extend
 
   with pytest.raises(ValueError):  # int64 qo_indptr
-    call(q, int8_cache, int8_cache, scales, scales, indptr.long(), table, lens,
-         page_size=page_size)
+    call(q, int8_cache, int8_cache, scales, scales, indptr.long(), table, lens, page_size=page_size)
   with pytest.raises(ValueError):  # qo_indptr must carry the trailing sentinel
     call(q, int8_cache, int8_cache, scales, scales, indptr[:2], table, lens, page_size=page_size)
   with pytest.raises(ValueError):  # fp16 cache
-    call(q, int8_cache.to(torch.float16), int8_cache, scales, scales, indptr, table, lens,
-         page_size=page_size)
+    call(
+      q,
+      int8_cache.to(torch.float16),
+      int8_cache,
+      scales,
+      scales,
+      indptr,
+      table,
+      lens,
+      page_size=page_size,
+    )
   with pytest.raises(ValueError):  # q_heads not a multiple of kv_heads
-    call(q[:, :3], int8_cache, int8_cache, scales, scales, indptr, table, lens,
-         page_size=page_size)
+    call(q[:, :3], int8_cache, int8_cache, scales, scales, indptr, table, lens, page_size=page_size)
   with pytest.raises(ValueError):  # unsupported head_dim
-    call(torch.randn(5, q_heads, 96, device="cuda", dtype=torch.float16), int8_cache, int8_cache,
-         scales, scales, indptr, table, lens, page_size=page_size)
+    call(
+      torch.randn(5, q_heads, 96, device="cuda", dtype=torch.float16),
+      int8_cache,
+      int8_cache,
+      scales,
+      scales,
+      indptr,
+      table,
+      lens,
+      page_size=page_size,
+    )
   with pytest.raises(ValueError):  # non-int32 scales
-    call(q, int8_cache, int8_cache, scales.half(), scales, indptr, table, lens,
-         page_size=page_size)
+    call(q, int8_cache, int8_cache, scales.half(), scales, indptr, table, lens, page_size=page_size)
   with pytest.raises(ValueError):  # seq_lens needs one entry per request
     call(q, int8_cache, int8_cache, scales, scales, indptr, table, lens[:1], page_size=page_size)
   with pytest.raises(ValueError):  # int64 page table
-    call(q, int8_cache, int8_cache, scales, scales, indptr, table.long(), lens,
-         page_size=page_size)
+    call(q, int8_cache, int8_cache, scales, scales, indptr, table.long(), lens, page_size=page_size)
 
 
 def test_attention_kv_int8_extend_reports_absolute_time():
@@ -921,13 +1016,16 @@ def test_attention_kv_int8_extend_reports_absolute_time():
   requests, kv_heads, group, head_dim, page_size = 1, 2, 4, 128, 16
   prefix_lens, q_lens = [1024], [1024]
   q, dense_k, dense_v, key, value, table, lens, indices, slots, indptr = _int8_extend_case(
-    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens)
-  k_cache, k_scales, v_cache, v_scales = _int8_caches(slots, kv_heads, head_dim, indices, key,
-                                                      value)
+    dtype, requests, kv_heads, group, head_dim, page_size, prefix_lens, q_lens
+  )
+  k_cache, k_scales, v_cache, v_scales = _int8_caches(
+    slots, kv_heads, head_dim, indices, key, value
+  )
 
   def run():
-    return ops.attention_kv_int8_extend(q, k_cache, v_cache, k_scales, v_scales, indptr, table,
-                                        lens, page_size=page_size)
+    return ops.attention_kv_int8_extend(
+      q, k_cache, v_cache, k_scales, v_scales, indptr, table, lens, page_size=page_size
+    )
 
   out = run()
   kd, vd = _dequantize_cache(dense_k, dense_v, [2048], dtype)
@@ -946,8 +1044,10 @@ def test_attention_kv_int8_extend_reports_absolute_time():
   end.record()
   torch.cuda.synchronize()
   millis = start.elapsed_time(end) / 20.0
-  print(f"\nattention_kv_int8_extend prefix=1024 q_len=1024 q_heads=8 kv_heads=2 "
-        f"head_dim=128: {millis:.3f} ms (max abs error {error:.2e})")
+  print(
+    f"\nattention_kv_int8_extend prefix=1024 q_len=1024 q_heads=8 kv_heads=2 "
+    f"head_dim=128: {millis:.3f} ms (max abs error {error:.2e})"
+  )
   assert millis < 100.0, millis
 
 
@@ -989,21 +1089,25 @@ def test_quantize_activation_int8_is_per_token(dtype):
   assert (dequantized - x.float()).abs().max() <= x_scale.float().max()
   # Every row uses its own dynamic range: the dequantized row amax tracks the
   # original row amax to within the scale rounding.
-  torch.testing.assert_close(dequantized.abs().amax(dim=1), x.float().abs().amax(dim=1),
-                             rtol=2e-2, atol=1e-4)
+  torch.testing.assert_close(
+    dequantized.abs().amax(dim=1), x.float().abs().amax(dim=1), rtol=2e-2, atol=1e-4
+  )
   assert x_scale[5] > x_scale[:5].max()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("shape,gemv_max_rows", [
-  ((1, 1024, 1024), 32),    # decode: single row, __dp4a GEMV
-  ((3, 1032, 1040), 32),    # decode: odd rows, K residue 16, N not a multiple of 8
-  ((64, 4096, 1024), 0),    # prefill: int8 tensor-core path
-  ((129, 1030, 1040), 0),   # M residue, N residue, K residue
-  ((300, 512, 96), 0),      # K residue inside the tile (96 = 64 + 32)
-  ((257, 200, 1040), 0),    # M/N residues on the tile boundaries
-  ((129, 200, 16), 0),      # a single k tile (K = 16)
-])
+@pytest.mark.parametrize(
+  "shape,gemv_max_rows",
+  [
+    ((1, 1024, 1024), 32),  # decode: single row, __dp4a GEMV
+    ((3, 1032, 1040), 32),  # decode: odd rows, K residue 16, N not a multiple of 8
+    ((64, 4096, 1024), 0),  # prefill: int8 tensor-core path
+    ((129, 1030, 1040), 0),  # M residue, N residue, K residue
+    ((300, 512, 96), 0),  # K residue inside the tile (96 = 64 + 32)
+    ((257, 200, 1040), 0),  # M/N residues on the tile boundaries
+    ((129, 200, 16), 0),  # a single k tile (K = 16)
+  ],
+)
 def test_gemm_w8a8_matches_dequantized_reference(dtype, shape, gemv_max_rows):
   m, n, k = shape
   torch.manual_seed(0)
@@ -1045,21 +1149,23 @@ def test_gemm_w8a8_rejects_unaligned_reduction():
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("shape", [
-  (1, 1024, 1024),    # decode-sized (the wrapper routes to the W8A16 GEMV)
-  (32, 4096, 1024),   # at the row threshold
-  (129, 1032, 1040),  # M residue, N residue, K residue on the tiled kernel
-  (300, 512, 96),     # K residue inside the tile
-  (65, 200, 16),      # a single k tile (K = 16), N not a multiple of 8
-  (128, 8192, 1024),  # qkv-ish prefill shape
-  (256, 16384, 1024), # lm_head-ish prefill shape (weights are int8 on purpose)
-])
+@pytest.mark.parametrize(
+  "shape",
+  [
+    (1, 1024, 1024),  # decode-sized (the wrapper routes to the W8A16 GEMV)
+    (32, 4096, 1024),  # at the row threshold
+    (129, 1032, 1040),  # M residue, N residue, K residue on the tiled kernel
+    (300, 512, 96),  # K residue inside the tile
+    (65, 200, 16),  # a single k tile (K = 16), N not a multiple of 8
+    (128, 8192, 1024),  # qkv-ish prefill shape
+    (256, 16384, 1024),  # lm_head-ish prefill shape (weights are int8 on purpose)
+  ],
+)
 def test_gemm_dequant_matches_dequantized_reference(dtype, shape):
   m, n, k = shape
   torch.manual_seed(0)
   x = torch.randn(m, k, device="cuda", dtype=dtype) * 0.5
-  qweight, scales = ops.quantize_weight_int8(
-    torch.randn(n, k, device="cuda", dtype=dtype) * 0.05)
+  qweight, scales = ops.quantize_weight_int8(torch.randn(n, k, device="cuda", dtype=dtype) * 0.05)
   # The kernel rounds the weight to the activation dtype during the conversion,
   # so the reference dequantizes the same way.
   dequantized = (qweight.float() * scales.float()[:, None]).to(dtype)
@@ -1077,10 +1183,10 @@ def test_gemm_dequant_uses_the_gemv_below_the_row_threshold():
   torch.manual_seed(0)
   x = torch.randn(2, 1024, device="cuda", dtype=torch.float16) * 0.5  # default cutoff is 4 rows
   qweight, scales = ops.quantize_weight_int8(
-    torch.randn(4096, 1024, device="cuda", dtype=torch.float16) * 0.05)
+    torch.randn(4096, 1024, device="cuda", dtype=torch.float16) * 0.05
+  )
 
-  assert torch.equal(ops.gemm_dequant(x, qweight, scales),
-                     ops.gemm_int8(x, qweight, scales))
+  assert torch.equal(ops.gemm_dequant(x, qweight, scales), ops.gemm_int8(x, qweight, scales))
 
 
 def test_gemm_dequant_ragged_n_stays_on_the_tiles():
@@ -1088,20 +1194,21 @@ def test_gemm_dequant_ragged_n_stays_on_the_tiles():
   torch.manual_seed(0)
   x = torch.randn(2, 1024, device="cuda", dtype=torch.float16) * 0.5  # below the row cutoff
   qweight, scales = ops.quantize_weight_int8(
-    torch.randn(1031, 1024, device="cuda", dtype=torch.float16) * 0.05)
+    torch.randn(1031, 1024, device="cuda", dtype=torch.float16) * 0.05
+  )
   dequantized = (qweight.float() * scales.float()[:, None]).to(torch.float16)
 
   out = ops.gemm_dequant(x, qweight, scales)  # N = 1031 is not a multiple of 8
 
-  torch.testing.assert_close(out.float(), x.float() @ dequantized.float().t(),
-                             rtol=5e-3, atol=5e-3)
+  torch.testing.assert_close(out.float(), x.float() @ dequantized.float().t(), rtol=5e-3, atol=5e-3)
   assert torch.equal(out, ops.gemm_dequant(x, qweight, scales, gemv_max_rows=0))
 
 
 def test_gemm_dequant_rejects_unaligned_reduction():
   x = torch.randn(64, 40, device="cuda", dtype=torch.float16)
-  qweight, scales = ops.quantize_weight_int8(torch.randn(32, 40, device="cuda",
-                                                         dtype=torch.float16))
+  qweight, scales = ops.quantize_weight_int8(
+    torch.randn(32, 40, device="cuda", dtype=torch.float16)
+  )
   with pytest.raises(ValueError):  # K = 40 is not a multiple of 16
     ops.gemm_dequant(x, qweight, scales, gemv_max_rows=0)
   with pytest.raises(ValueError):  # fp32 scales do not carry the activation dtype

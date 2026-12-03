@@ -356,6 +356,7 @@ class RadixCache(IPrefixCache):
 
   def state_lru_snapshot(self) -> dict:
     """可观测性：两层各自按优先级排序的（长度, 命中次数, 是否被引用）。"""
+
     def collect(tier: str):
       rows = []
       stack = [self.root]
@@ -772,8 +773,6 @@ class RadixCache(IPrefixCache):
     chain = self.page_chain(node)
     return chain[-1] if chain else 0
 
-
-
   def _split_node(self, key: list[int], child: TreeNode, split_len: int):
     # new_node -> child
     new_node = TreeNode()
@@ -860,9 +859,9 @@ class RadixCache(IPrefixCache):
       for key, child in current_node.children.items():
         stack.append((child, current_indent + 2))
 
-        assert key == self.get_child_key_fn(
-          child.key
-        ), f"{key=}, {self.get_child_key_fn(child.key)=}"
+        assert key == self.get_child_key_fn(child.key), (
+          f"{key=}, {self.get_child_key_fn(child.key)=}"
+        )
 
   def _delete_leaf(self, node):
     key = self.get_child_key_fn(node.key)

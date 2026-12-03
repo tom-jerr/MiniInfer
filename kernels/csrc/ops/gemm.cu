@@ -13,12 +13,8 @@
 //
 // The host entry picks between them; ``kernels/ops.py`` only validates shapes.
 
-#include "../common.h"
-
 #include <cstdint>
-
 #include <cute/tensor.hpp>
-
 #include <cutlass/bfloat16.h>
 #include <cutlass/epilogue/collective/default_epilogue.hpp>
 #include <cutlass/epilogue/thread/linear_combination.h>
@@ -26,6 +22,8 @@
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cutlass/half.h>
+
+#include "../common.h"
 
 namespace miniinfer::kernel {
 namespace {
@@ -54,10 +52,8 @@ constexpr int kGemvVec = 8;  // 2-byte elements per 16-byte vector
 // for a type whose alignment it can trust, and the strided offsets built from a
 // runtime ``k`` are exactly such a case.  Every index below is in vector units.
 template <class Element, int kRows, int kCols>
-__global__ __launch_bounds__(kGemvThreads) void GemvKernel(const uint4* __restrict__ x,
-                                                           const uint4* __restrict__ w,
-                                                           Element* __restrict__ y, int m, int n,
-                                                           int k) {
+__global__ __launch_bounds__(kGemvThreads) void GemvKernel(const uint4* __restrict__ x, const uint4* __restrict__ w,
+                                                           Element* __restrict__ y, int m, int n, int k) {
   // K vectors staged per shared-memory pass.  kMaxGemvRows rows of this many
   // 16-byte vectors must stay inside the 48 KiB static shared-memory budget:
   // 64 * 32 * 16 B = 32 KiB.
@@ -134,8 +130,7 @@ __global__ __launch_bounds__(kGemvThreads) void GemvKernel(const uint4* __restri
 #pragma unroll
         for (int c = 0; c < kCols; ++c) {
           if (full_cols || col0 + c < n) {
-            acc[c][r] = fmaf(
-                xv, static_cast<float>(w_elem[static_cast<int64_t>(col0 + c) * k + k0]), acc[c][r]);
+            acc[c][r] = fmaf(xv, static_cast<float>(w_elem[static_cast<int64_t>(col0 + c) * k + k0]), acc[c][r]);
           }
         }
       }
@@ -164,18 +159,17 @@ struct GemvShape {
 };
 
 constexpr GemvShape GemvPlan(int64_t m) {
-  return m <= 1 ? GemvShape{1, 4}
-       : m <= 2 ? GemvShape{2, 4}
-       : m <= 4 ? GemvShape{4, 4}
-       : m <= 8 ? GemvShape{8, 2}
-       : m <= 16 ? GemvShape{16, 2}
-       : m <= 32 ? GemvShape{32, 2}
-       : GemvShape{kMaxGemvRows, 1};
+  return m <= 1    ? GemvShape{1, 4}
+         : m <= 2  ? GemvShape{2, 4}
+         : m <= 4  ? GemvShape{4, 4}
+         : m <= 8  ? GemvShape{8, 2}
+         : m <= 16 ? GemvShape{16, 2}
+         : m <= 32 ? GemvShape{32, 2}
+                   : GemvShape{kMaxGemvRows, 1};
 }
 
 template <class Element>
-void LaunchGemv(const void* x, const void* w, void* y, int64_t m, int64_t n, int64_t k,
-                cudaStream_t stream) {
+void LaunchGemv(const void* x, const void* w, void* y, int64_t m, int64_t n, int64_t k, cudaStream_t stream) {
   const auto* x_vecs = static_cast<const uint4*>(x);
   const auto* w_vecs = static_cast<const uint4*>(w);
   auto* y_ptr = static_cast<Element*>(y);
@@ -183,8 +177,7 @@ void LaunchGemv(const void* x, const void* w, void* y, int64_t m, int64_t n, int
   const int ni = static_cast<int>(n);
   const int ki = static_cast<int>(k);
   const GemvShape plan = GemvPlan(m);
-  const unsigned grid =
-      static_cast<unsigned>((n + kGemvThreads * plan.cols - 1) / (kGemvThreads * plan.cols));
+  const unsigned grid = static_cast<unsigned>((n + kGemvThreads * plan.cols - 1) / (kGemvThreads * plan.cols));
 #define MINIINFER_GEMV_LAUNCH(kRows, kCols) \
   GemvKernel<Element, kRows, kCols><<<grid, kGemvThreads, 0, stream>>>(x_vecs, w_vecs, y_ptr, rows, ni, ki)
   switch (plan.rows) {
@@ -229,67 +222,57 @@ struct TiledConfig {
   using TiledMma = TiledMMA<MMA_Atom<MmaAtom>, Layout<Shape<_2, _2, _1>>, Tile<_32, _32, _16>>;
 
   // A is row-major (M, K): 32 K-elements (64B) per swizzled row.
-  using SmemLayoutAtomA = decltype(composition(
-      Swizzle<2, 3, 3>{}, Layout<Shape<_8, _32>, Stride<_32, _1>>{}));
-  using GmemTiledCopyA = decltype(make_tiled_copy(
-      Copy_Atom<SM80_CP_ASYNC_CACHEALWAYS<uint128_t>, Element>{},
-      Layout<Shape<_32, _4>, Stride<_4, _1>>{}, Layout<Shape<_1, _8>>{}));
+  using SmemLayoutAtomA = decltype(composition(Swizzle<2, 3, 3>{}, Layout<Shape<_8, _32>, Stride<_32, _1>>{}));
+  using GmemTiledCopyA = decltype(make_tiled_copy(Copy_Atom<SM80_CP_ASYNC_CACHEALWAYS<uint128_t>, Element>{},
+                                                  Layout<Shape<_32, _4>, Stride<_4, _1>>{}, Layout<Shape<_1, _8>>{}));
   using SmemCopyAtomA = Copy_Atom<SM75_U32x4_LDSM_N, Element>;
 
   // B is the nn.Linear weight [N, K], also reduction-major, so it uses the same
   // smem atom / LDSM shape as A; only the gmem copy differs, because a B tile is
   // (N, K) with the K mode contiguous instead of (M, K).
-  using SmemLayoutAtomB = decltype(composition(
-      Swizzle<2, 3, 3>{}, Layout<Shape<_8, _32>, Stride<_32, _1>>{}));
-  using GmemTiledCopyB = decltype(make_tiled_copy(
-      Copy_Atom<SM80_CP_ASYNC_CACHEALWAYS<uint128_t>, Element>{},
-      Layout<Shape<_32, _4>, Stride<_4, _1>>{}, Layout<Shape<_1, _8>>{}));
+  using SmemLayoutAtomB = decltype(composition(Swizzle<2, 3, 3>{}, Layout<Shape<_8, _32>, Stride<_32, _1>>{}));
+  using GmemTiledCopyB = decltype(make_tiled_copy(Copy_Atom<SM80_CP_ASYNC_CACHEALWAYS<uint128_t>, Element>{},
+                                                  Layout<Shape<_32, _4>, Stride<_4, _1>>{}, Layout<Shape<_1, _8>>{}));
   using SmemCopyAtomB = Copy_Atom<SM75_U32x4_LDSM_N, Element>;
 
-  using StrideA = cutlass::gemm::TagToStrideA_t<cutlass::layout::RowMajor>;      // (K, 1)
-  using StrideB = cutlass::gemm::TagToStrideB_t<cutlass::layout::ColumnMajor>;   // (1, K)
+  using StrideA = cutlass::gemm::TagToStrideA_t<cutlass::layout::RowMajor>;     // (K, 1)
+  using StrideB = cutlass::gemm::TagToStrideB_t<cutlass::layout::ColumnMajor>;  // (1, K)
   using StrideC = cutlass::gemm::TagToStrideC_t<cutlass::layout::RowMajor>;
 
-  using CollectiveMainloop = cutlass::gemm::collective::CollectiveMma<
-      DispatchPolicy, TileShape, Element, StrideA, Element, StrideB, TiledMma, GmemTiledCopyA,
-      SmemLayoutAtomA, SmemCopyAtomA, cute::identity, GmemTiledCopyB, SmemLayoutAtomB,
-      SmemCopyAtomB, cute::identity>;
+  using CollectiveMainloop =
+      cutlass::gemm::collective::CollectiveMma<DispatchPolicy, TileShape, Element, StrideA, Element, StrideB, TiledMma,
+                                               GmemTiledCopyA, SmemLayoutAtomA, SmemCopyAtomA, cute::identity,
+                                               GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB, cute::identity>;
 
-  using EpilogueOp =
-      cutlass::epilogue::thread::LinearCombination<Element, 1, Accumulator, float>;
-  using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogue<
-      Element, StrideC, StrideC, EpilogueOp, cutlass::gemm::EpilogueDefault>;
+  using EpilogueOp = cutlass::epilogue::thread::LinearCombination<Element, 1, Accumulator, float>;
+  using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogue<Element, StrideC, StrideC, EpilogueOp,
+                                                                            cutlass::gemm::EpilogueDefault>;
 
-  using GemmKernel =
-      cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue>;
+  using GemmKernel = cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue>;
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
 };
 
 template <class Element, class MmaAtom>
-void LaunchTiled(const void* x, const void* w, void* out, int64_t m, int64_t n, int64_t k,
-                 cudaStream_t stream) {
+void LaunchTiled(const void* x, const void* w, void* out, int64_t m, int64_t n, int64_t k, cudaStream_t stream) {
   using Cfg = TiledConfig<Element, MmaAtom>;
   const auto* x_ptr = static_cast<const Element*>(x);
   const auto* w_ptr = static_cast<const Element*>(w);
   auto* out_ptr = static_cast<Element*>(out);
 
   const int64_t kn = k * n;
-  const typename Cfg::ProblemShape problem{static_cast<int>(m), static_cast<int>(n),
-                                           static_cast<int>(k), 1};
+  const typename Cfg::ProblemShape problem{static_cast<int>(m), static_cast<int>(n), static_cast<int>(k), 1};
   const typename Cfg::StrideA stride_a{int64_t(k), _1{}, m * k};
   const typename Cfg::StrideB stride_b{int64_t(k), _1{}, kn};
   const typename Cfg::StrideC stride_c{int64_t(n), _1{}, m * n};
 
-  typename Cfg::Gemm::Arguments arguments{
-      cutlass::gemm::GemmUniversalMode::kGemm,
-      problem,
-      {x_ptr, stride_a, w_ptr, stride_b},
-      {{1.0f, 0.0f}, out_ptr, stride_c, out_ptr, stride_c}};
+  typename Cfg::Gemm::Arguments arguments{cutlass::gemm::GemmUniversalMode::kGemm,
+                                          problem,
+                                          {x_ptr, stride_a, w_ptr, stride_b},
+                                          {{1.0f, 0.0f}, out_ptr, stride_c, out_ptr, stride_c}};
 
   const cutlass::Status status = Cfg::Gemm::can_implement(arguments);
   TVM_FFI_CHECK(status == cutlass::Status::kSuccess, ValueError)
-      << "gemm: unsupported problem (" << m << "x" << n << "x" << k
-      << "): " << cutlassGetStatusString(status);
+      << "gemm: unsupported problem (" << m << "x" << n << "x" << k << "): " << cutlassGetStatusString(status);
   typename Cfg::Gemm operation;
   const cutlass::Status launched = operation(arguments, nullptr, stream);
   TVM_FFI_CHECK(launched == cutlass::Status::kSuccess, RuntimeError)
@@ -308,10 +291,8 @@ void Gemm(ffi::TensorView x, ffi::TensorView w, ffi::TensorView out, int64_t gem
   CheckGemmTensor(out, "out");
   CheckSameDevice(x, w, "x", "w");
   CheckSameDevice(x, out, "x", "out");
-  TVM_FFI_CHECK(SameDType(x, w) && SameDType(x, out), TypeError)
-      << "gemm: x, w and out must share one dtype";
-  TVM_FFI_CHECK(DTypeBytes(x) == 2, TypeError)
-      << "gemm: only fp16/bf16 operands are supported";
+  TVM_FFI_CHECK(SameDType(x, w) && SameDType(x, out), TypeError) << "gemm: x, w and out must share one dtype";
+  TVM_FFI_CHECK(DTypeBytes(x) == 2, TypeError) << "gemm: only fp16/bf16 operands are supported";
 
   const int64_t m = x.size(0);
   const int64_t k = x.size(1);
@@ -347,12 +328,10 @@ void Gemm(ffi::TensorView x, ffi::TensorView w, ffi::TensorView out, int64_t gem
       LaunchGemv<cutlass::bfloat16_t>(x_ptr, w_ptr, out_ptr, m, n, k, stream);
     }
   } else if (is_fp16) {
-    LaunchTiled<cutlass::half_t, SM80_16x8x16_F32F16F16F32_TN>(x_ptr, w_ptr, out_ptr, m, n, k,
-                                                               stream);
+    LaunchTiled<cutlass::half_t, SM80_16x8x16_F32F16F16F32_TN>(x_ptr, w_ptr, out_ptr, m, n, k, stream);
   } else {
     TVM_FFI_CHECK(is_bf16, TypeError) << "gemm: unsupported dtype";
-    LaunchTiled<cutlass::bfloat16_t, SM80_16x8x16_F32BF16BF16F32_TN>(x_ptr, w_ptr, out_ptr, m, n,
-                                                                     k, stream);
+    LaunchTiled<cutlass::bfloat16_t, SM80_16x8x16_F32BF16BF16F32_TN>(x_ptr, w_ptr, out_ptr, m, n, k, stream);
   }
   TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
 }

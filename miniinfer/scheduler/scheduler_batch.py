@@ -1,12 +1,14 @@
 from __future__ import annotations
+
+import secrets
+from copy import copy
 from dataclasses import dataclass, replace
 from enum import IntEnum, auto
-from typing import Optional, List, ClassVar
-import secrets
+from itertools import count
+from typing import ClassVar, List, Optional
 
 import torch
-from itertools import count
-from copy import copy
+
 from miniinfer.layers.attention_backend.base_backend import AttentionBackend
 from miniinfer.utils import get_logger
 from miniinfer.utils.sampling_params import SamplingParams
@@ -57,8 +59,11 @@ class Req:
     # Own validated parameters; caller mutation cannot change an in-flight draw.
     self.sampling_params = sampling_params
     # Data-plane RNG identity; slot IDs and scheduling order never select draws.
-    self.sampling_seed = sampling_params.seed if sampling_params.seed is not None else (
-      secrets.randbits(64) if sampling_params.temperature > 0 else 0)
+    self.sampling_seed = (
+      sampling_params.seed
+      if sampling_params.seed is not None
+      else (secrets.randbits(64) if sampling_params.temperature > 0 else 0)
+    )
     # ============ sampling related ============
     self.temperature = sampling_params.temperature
     self.max_tokens = sampling_params.max_tokens
@@ -412,9 +417,9 @@ class ForwardBatch:
       # CPU-side flag: 是否任一序列请求了 top-k(>0) 或 top-p(<1.0) 过滤。
       # 供 Sampler 选择快速 greedy/temperature 路径 vs flashinfer top-k/top-p 路径，
       # 避免在 GPU 上做 .any() 触发 sync。
-      forward_batch.sampling_enable_top_k_top_p = any(
-        int(k) > 0 for k in top_ks
-      ) or any(float(p) < 1.0 for p in top_ps)
+      forward_batch.sampling_enable_top_k_top_p = any(int(k) > 0 for k in top_ks) or any(
+        float(p) < 1.0 for p in top_ps
+      )
       # CPU-side temperature 路由 flag：
       #   all_greedy = 全部 temperature<=0；all_non_greedy = 全部 temperature>0。
       #   让 Sampler 对纯 greedy 走 argmax、对纯 temp>0 走 flashinfer 融合采样，

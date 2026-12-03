@@ -1,6 +1,6 @@
-import sys
-import os
 import argparse
+import os
+import sys
 import traceback
 
 # Add workspace to path

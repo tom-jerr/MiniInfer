@@ -46,9 +46,7 @@ _TEXT_TOWER_PREFIXES = ("model.language_model.", "language_model.", "model.", ""
 
 def _proj(x: torch.Tensor, module: nn.Module, kind: str | None = None) -> torch.Tensor:
   """线性层入口：兼容 fp16 权重与「加载时量化」的 int8 权重（带 ``weight_scale``）。"""
-  return linear(
-    x, module.weight, kind=kind, weight_scale=getattr(module, "weight_scale", None)
-  )
+  return linear(x, module.weight, kind=kind, weight_scale=getattr(module, "weight_scale", None))
 
 
 #: GDN（线性注意力）recurrent 状态的存储精度：``auto``/``fp32`` 保持 fp32，
@@ -106,7 +104,9 @@ def _fla_ops() -> tuple | None:
       except Exception as exc:  # pragma: no cover - optional dependency
         from miniinfer.utils import get_logger
 
-        get_logger(__name__).warning("flash-linear-attention 不可用(%r)，hybrid 走 torch 参考路径", exc)
+        get_logger(__name__).warning(
+          "flash-linear-attention 不可用(%r)，hybrid 走 torch 参考路径", exc
+        )
         _FLA_OPS = False
   return None if _FLA_OPS is False else _FLA_OPS
 
@@ -168,7 +168,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
   batch, num_key_value_heads, slen, head_dim = hidden_states.shape
   if n_rep == 1:
     return hidden_states
-  hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+  hidden_states = hidden_states[:, :, None, :, :].expand(
+    batch, num_key_value_heads, n_rep, slen, head_dim
+  )
   return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
@@ -188,7 +190,9 @@ def causal_conv1d_fn(hidden_states: torch.Tensor, weight, bias=None, activation:
   return out.to(hidden_states.dtype)
 
 
-def causal_conv1d_update(hidden_states: torch.Tensor, conv_state: torch.Tensor, weight, bias=None, activation=None):
+def causal_conv1d_update(
+  hidden_states: torch.Tensor, conv_state: torch.Tensor, weight, bias=None, activation=None
+):
   """decode 的 depthwise causal conv：``(b, C, s)`` 新输入 + 原地更新 ``conv_state (b, C, k-1+s)``。
 
   手动展开成「最近 k 个输入的内积」而不是 ``F.conv1d``：k=4、s=1 的深度可分离卷积
@@ -202,7 +206,11 @@ def causal_conv1d_update(hidden_states: torch.Tensor, conv_state: torch.Tensor, 
   window = torch.cat([conv_state, hidden_states], dim=-1)  # [b, C, k-1+s]
   conv_state.copy_(window[:, :, -state_len:])
   taps = window.float().unfold(-1, kernel, 1)  # [b, C, L, k]
-  w = (weight.reshape(1, hidden_size, 1, kernel) if weight.dim() == 3 else weight.reshape(1, hidden_size, 1, kernel)).float()
+  w = (
+    weight.reshape(1, hidden_size, 1, kernel)
+    if weight.dim() == 3
+    else weight.reshape(1, hidden_size, 1, kernel)
+  ).float()
   out = (taps * w).sum(-1)[:, :, -seq_len:]
   if bias is not None:
     out = out + bias.reshape(1, -1, 1).float()
@@ -227,7 +235,9 @@ def torch_chunk_gated_delta_rule(
   if use_qk_l2norm_in_kernel:
     query = l2norm(query, dim=-1, eps=1e-6)
     key = l2norm(key, dim=-1, eps=1e-6)
-  query, key, value, beta, g = [x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)]
+  query, key, value, beta, g = [
+    x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
+  ]
 
   batch_size, num_heads, sequence_length, k_head_dim = key.shape
   v_head_dim = value.shape[-1]
@@ -244,10 +254,13 @@ def torch_chunk_gated_delta_rule(
   v_beta = value * beta.unsqueeze(-1)
   k_beta = key * beta.unsqueeze(-1)
   query, key, value, k_beta, v_beta = [
-    x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)
+    x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
+    for x in (query, key, value, k_beta, v_beta)
   ]
   g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-  mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+  mask = torch.triu(
+    torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0
+  )
 
   g = g.cumsum(dim=-1)
   decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
@@ -260,12 +273,16 @@ def torch_chunk_gated_delta_rule(
   value = attn @ v_beta
   k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
   last_recurrent_state = (
-    torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
+    torch.zeros(
+      batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device
+    )
     if initial_state is None
     else initial_state.to(value)
   )
   core_attn_out = torch.zeros_like(value)
-  mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
+  mask = torch.triu(
+    torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1
+  )
 
   for i in range(total_sequence_length // chunk_size):
     q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
@@ -281,7 +298,9 @@ def torch_chunk_gated_delta_rule(
 
   if not output_final_state:
     last_recurrent_state = None
-  core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
+  core_attn_out = core_attn_out.reshape(
+    core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1]
+  )
   core_attn_out = core_attn_out[:, :, :sequence_length]
   core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
   return core_attn_out, last_recurrent_state
@@ -305,16 +324,22 @@ def torch_recurrent_gated_delta_rule(
   if use_qk_l2norm_in_kernel:
     query = l2norm(query, dim=-1, eps=1e-6)
     key = l2norm(key, dim=-1, eps=1e-6)
-  query, key, value, beta, g = [x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)]
+  query, key, value, beta, g = [
+    x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
+  ]
 
   batch_size, num_heads, sequence_length, k_head_dim = key.shape
   v_head_dim = value.shape[-1]
   scale = 1 / (query.shape[-1] ** 0.5)
   query = query * scale
 
-  core_attn_out = torch.zeros(batch_size, num_heads, sequence_length, v_head_dim, dtype=value.dtype, device=value.device)
+  core_attn_out = torch.zeros(
+    batch_size, num_heads, sequence_length, v_head_dim, dtype=value.dtype, device=value.device
+  )
   last_recurrent_state = (
-    torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device)
+    torch.zeros(
+      batch_size, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device
+    )
     if initial_state is None
     else initial_state.to(value)
   )
@@ -498,7 +523,9 @@ class Qwen35RotaryEmbedding(nn.Module):
     self.register_buffer("inv_freq", self._compute_inv_freq(), persistent=False)
 
   def _compute_inv_freq(self) -> torch.Tensor:
-    return 1.0 / (self.rope_theta ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim))
+    return 1.0 / (
+      self.rope_theta ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim)
+    )
 
   def _apply(self, fn, recurse=True):
     """``inv_freq`` 必须始终是 fp32。
@@ -522,7 +549,12 @@ class Qwen35RotaryEmbedding(nn.Module):
   def forward(self, x: torch.Tensor, position_ids: torch.Tensor):
     if position_ids.ndim == 2:
       position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
-    inv_freq_expanded = self.inv_freq[None, None, :, None].float().expand(3, position_ids.shape[1], -1, 1).to(x.device)
+    inv_freq_expanded = (
+      self.inv_freq[None, None, :, None]
+      .float()
+      .expand(3, position_ids.shape[1], -1, 1)
+      .to(x.device)
+    )
     position_ids_expanded = position_ids[:, :, None, :].float()
     freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(2, 3)
     freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)
@@ -541,9 +573,15 @@ class Qwen35MLP(nn.Module, WeightLoaderMixin):
 
   def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     with torch.no_grad():
-      self.gate_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.gate_proj.weight"], device, dtype))
-      self.up_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.up_proj.weight"], device, dtype))
-      self.down_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.down_proj.weight"], device, dtype))
+      self.gate_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.gate_proj.weight"], device, dtype)
+      )
+      self.up_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.up_proj.weight"], device, dtype)
+      )
+      self.down_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.down_proj.weight"], device, dtype)
+      )
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     with stage("model::mlp.gate_up_proj"):
@@ -591,10 +629,18 @@ class Qwen35Attention(nn.Module, WeightLoaderMixin):
 
   def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     with torch.no_grad():
-      self.q_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.q_proj.weight"], device, dtype))
-      self.k_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.k_proj.weight"], device, dtype))
-      self.v_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.v_proj.weight"], device, dtype))
-      self.o_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.o_proj.weight"], device, dtype))
+      self.q_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.q_proj.weight"], device, dtype)
+      )
+      self.k_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.k_proj.weight"], device, dtype)
+      )
+      self.v_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.v_proj.weight"], device, dtype)
+      )
+      self.o_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.o_proj.weight"], device, dtype)
+      )
     self.q_norm.load_weights(state_dict, f"{prefix}.q_norm", device, dtype)
     self.k_norm.load_weights(state_dict, f"{prefix}.k_norm", device, dtype)
 
@@ -752,12 +798,16 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
           self._to_device(state_dict[f"{prefix}.{name}.weight"], device, dtype)
         )
         offset += width
-      self.out_proj.weight.copy_(self._to_device(state_dict[f"{prefix}.out_proj.weight"], device, dtype))
+      self.out_proj.weight.copy_(
+        self._to_device(state_dict[f"{prefix}.out_proj.weight"], device, dtype)
+      )
       # A_log / dt_bias 按模型 dtype 存放（HF 加载 bf16 时同样会把 fp32 的 A_log 转成 bf16），
       # 计算时再 upcast 到 fp32。
       self.A_log.copy_(self._to_device(state_dict[f"{prefix}.A_log"], device, dtype))
       self.dt_bias.copy_(self._to_device(state_dict[f"{prefix}.dt_bias"], device, dtype))
-      self.conv1d_weight.copy_(self._to_device(state_dict[f"{prefix}.conv1d.weight"], device, dtype))
+      self.conv1d_weight.copy_(
+        self._to_device(state_dict[f"{prefix}.conv1d.weight"], device, dtype)
+      )
     self.norm.load_weights(state_dict, f"{prefix}.norm", device, dtype)
 
   def _in_proj_split(self, x: torch.Tensor):
@@ -790,16 +840,16 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       if all(cs is not None for cs in conv_states):
         state = torch.cat(conv_states, dim=0).to(conv_in.dtype)  # [B, conv_dim, k]（最近 k 个输入）
       else:  # 没有历史状态（理论上不该出现在 decode）：左侧补零
-        state = torch.zeros(
-          (B, self.conv_dim, k), dtype=conv_in.dtype, device=conv_in.device
-        )
+        state = torch.zeros((B, self.conv_dim, k), dtype=conv_in.dtype, device=conv_in.device)
       out = causal_conv1d_update(conv_in, state, self.conv1d_weight, None, activation="silu")
       for i, lc in enumerate(layer_caches):
         _store_conv_state(lc, state[i : i + 1])
       mixed_qkv = out.transpose(1, 2)  # [B,1,conv_dim]
 
     with stage("model::linear_attn.delta_rule"):
-      query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+      query, key, value = torch.split(
+        mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1
+      )
       query = query.reshape(B, 1, -1, self.head_k_dim)
       key = key.reshape(B, 1, -1, self.head_k_dim)
       value = value.reshape(B, 1, -1, self.head_v_dim)
@@ -838,7 +888,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       cached = {}
       self._conv_zero_cache = cached
     if key not in cached:
-      cached[key] = torch.zeros(1, like.shape[1], self.conv_kernel_size, dtype=like.dtype, device=like.device)
+      cached[key] = torch.zeros(
+        1, like.shape[1], self.conv_kernel_size, dtype=like.dtype, device=like.device
+      )
     return cached[key]
 
   def forward_batched_decode_pooled(
@@ -901,7 +953,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
         initial_state=rec,
         output_final_state=True,
       )
-      new_state = last_state if last_state.dtype == rec_pool.dtype else last_state.to(rec_pool.dtype)
+      new_state = (
+        last_state if last_state.dtype == rec_pool.dtype else last_state.to(rec_pool.dtype)
+      )
       rec_pool.index_copy_(0, slots, new_state)
 
     with stage("model::linear_attn.out_norm"):
@@ -929,7 +983,10 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
     if ops is None or not x.is_cuda or x.shape[0] == 0:
       return None
     if os.environ.get("MINIINFER_HYBRID_BATCHED_PREFILL", "1").strip().lower() in (
-      "0", "false", "off", "no",
+      "0",
+      "false",
+      "off",
+      "no",
     ):
       return None  # 实验开关：回退逐序列 torch 路径（A/B 用）
     fused_chunk = ops[2]
@@ -958,7 +1015,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       # 每段前面的 k 个真实历史值已隔离相邻序列，短段不能再补零，
       # 否则会抹掉 continuation 的卷积历史。新状态取 [历史, 输入] 的尾 k 个。
       blocks, keep = [], []
-      pooled_prev = conv_pool.index_select(0, slots).to(mixed_t.dtype) if conv_pool is not None else None
+      pooled_prev = (
+        conv_pool.index_select(0, slots).to(mixed_t.dtype) if conv_pool is not None else None
+      )
       for index, (start, end, lc) in enumerate(seq_slices):
         seg = mixed_t[:, :, start:end]
         length = seg.shape[-1]
@@ -980,7 +1039,11 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       for lc, length, index in keep:
         blob_in, blob_out = blocks[index], pieces[index]
         outs.append(blob_out[:, :, -length:])
-        tail = torch.cat((blocks[index - 1], blob_in), dim=-1)[:, :, -k:] if length < k else blob_in[:, :, -k:]
+        tail = (
+          torch.cat((blocks[index - 1], blob_in), dim=-1)[:, :, -k:]
+          if length < k
+          else blob_in[:, :, -k:]
+        )
         if pooled_prev is not None:
           new_states.append(tail)
         elif lc is not None:
@@ -1016,9 +1079,7 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       else:
         initial_state = None
 
-      cu_seqlens = torch.tensor(
-        [0, *itertools.accumulate(lens)], dtype=torch.int32, device=device
-      )
+      cu_seqlens = torch.tensor([0, *itertools.accumulate(lens)], dtype=torch.int32, device=device)
       core_attn_out, last_state = fused_chunk(
         query,
         key,
@@ -1036,7 +1097,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
         cu_seqlens_cpu=cu_seqlens.cpu(),
       )
       if rec_pool is not None:
-        new_states = last_state if last_state.dtype == rec_pool.dtype else last_state.to(rec_pool.dtype)
+        new_states = (
+          last_state if last_state.dtype == rec_pool.dtype else last_state.to(rec_pool.dtype)
+        )
         rec_pool.index_copy_(0, slots, new_states)
       else:
         for i, (_start, _end, lc) in enumerate(seq_slices):
@@ -1055,7 +1118,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
     with stage("model::linear_attn.out_proj"):
       return _proj(o, self.out_proj, kind="dense").reshape(-1, self.hidden_size)
 
-  def forward(self, hidden_states: torch.Tensor, layer_cache: Qwen35LayerCache | None = None) -> torch.Tensor:
+  def forward(
+    self, hidden_states: torch.Tensor, layer_cache: Qwen35LayerCache | None = None
+  ) -> torch.Tensor:
     batch, seq_len, _ = hidden_states.shape
     # 状态的存储精度（fp32 / 16 bit / 8 bit）：每次更新后落到该精度，
     # 进 delta rule 前由 kernel 侧或显式 upcast 回 fp32。
@@ -1092,7 +1157,9 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
       mixed_qkv = mixed_qkv.transpose(1, 2)
 
     with stage("model::linear_attn.delta_rule"):
-      query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+      query, key, value = torch.split(
+        mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1
+      )
       query = query.reshape(batch, seq_len, -1, self.head_k_dim)
       key = key.reshape(batch, seq_len, -1, self.head_k_dim)
       value = value.reshape(batch, seq_len, -1, self.head_v_dim)
@@ -1138,17 +1205,17 @@ class Qwen35GatedDeltaNet(nn.Module, WeightLoaderMixin):
             use_qk_l2norm_in_kernel=True,
           )
         else:
-              core_attn_out, last_state = torch_chunk_gated_delta_rule(
-              query,
-              key,
-              value,
-              g=g,
-              beta=beta,
-              chunk_size=64,
-              initial_state=initial_state,
-              output_final_state=output_final_state,
-              use_qk_l2norm_in_kernel=True,
-            )
+          core_attn_out, last_state = torch_chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            chunk_size=64,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+          )
       if last_state is not None and last_state.dtype != state_dtype:
         # 状态存储精度（fp16/bf16/fp8 实验档）：量化误差会在序列上累积
         last_state = last_state.to(state_dtype)
@@ -1184,7 +1251,9 @@ class Qwen35DecoderLayer(nn.Module, WeightLoaderMixin):
 
   def load_weights(self, state_dict: dict[str, torch.Tensor], prefix: str, device, dtype):
     self.input_layernorm.load_weights(state_dict, f"{prefix}.input_layernorm", device, dtype)
-    self.post_attention_layernorm.load_weights(state_dict, f"{prefix}.post_attention_layernorm", device, dtype)
+    self.post_attention_layernorm.load_weights(
+      state_dict, f"{prefix}.post_attention_layernorm", device, dtype
+    )
     if self.block_type == "linear_attention":
       self.linear_attn.load_weights(state_dict, f"{prefix}.linear_attn", device, dtype)
     else:
@@ -1270,7 +1339,9 @@ class Qwen35DecoderLayer(nn.Module, WeightLoaderMixin):
 
     return self._mlp_block(hidden_states, residual)
 
-  def _linear_attn_batched_decode(self, hidden_states: torch.Tensor, seq_slices: list) -> torch.Tensor:
+  def _linear_attn_batched_decode(
+    self, hidden_states: torch.Tensor, seq_slices: list
+  ) -> torch.Tensor:
     """decode 的批量路径；FLA 不可用 / 状态未就绪时回退逐序列。"""
     layer_caches, ready = [], True
     for _start, _end, cache in seq_slices:
@@ -1306,31 +1377,34 @@ class Qwen35DecoderLayer(nn.Module, WeightLoaderMixin):
     out = torch.empty_like(hidden_states)
     for start, end, cache in seq_slices:
       layer_cache = None if cache is None else cache[self.layer_id]
-      out[start:end] = self.linear_attn(
-        hidden_states[start:end].unsqueeze(0), layer_cache
-      )[0]
+      out[start:end] = self.linear_attn(hidden_states[start:end].unsqueeze(0), layer_cache)[0]
     return out
 
 
 class Qwen35Model(nn.Module, WeightLoaderMixin):
-  def __init__(self, config: Qwen35Config, device: torch.device, precision: torch.dtype = torch.bfloat16):
+  def __init__(
+    self, config: Qwen35Config, device: torch.device, precision: torch.dtype = torch.bfloat16
+  ):
     super().__init__()
     self.config = config
     self.device = device
     self.precision = precision
     # 线性注意力层 id 与它们在 active 状态池里的下标（池按 linear 层顺序排列）
-    self.linear_layer_ids = [
-      i for i, t in enumerate(config.layer_types) if t == "linear_attention"
-    ]
+    self.linear_layer_ids = [i for i, t in enumerate(config.layer_types) if t == "linear_attention"]
     self.linear_rank: dict[int, int] = {
       layer_id: rank for rank, layer_id in enumerate(self.linear_layer_ids)
     }
     #: 按 req_pool_idx 索引的 active 状态池（见 attach_engine_cache / G3 设计）
     self.active_state_pool: dict | None = None
 
-    self.embedding = VocabEmbedding(vocab_size=config.vocab_size, embedding_dim=config.hidden_size).to(device)
+    self.embedding = VocabEmbedding(
+      vocab_size=config.vocab_size, embedding_dim=config.hidden_size
+    ).to(device)
     self.layers = nn.ModuleList(
-      [Qwen35DecoderLayer(config, layer_id).to(device).to(precision) for layer_id in range(config.num_hidden_layers)]
+      [
+        Qwen35DecoderLayer(config, layer_id).to(device).to(precision)
+        for layer_id in range(config.num_hidden_layers)
+      ]
     )
     self.norm = Qwen35RMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(device).to(precision)
 
@@ -1357,7 +1431,11 @@ class Qwen35Model(nn.Module, WeightLoaderMixin):
     batch, seq_len = input_ids.shape
     if positions is None:
       past_len = cache.seq_len if cache is not None else 0
-      positions = torch.arange(past_len, past_len + seq_len, device=input_ids.device).view(1, -1).expand(batch, -1)
+      positions = (
+        torch.arange(past_len, past_len + seq_len, device=input_ids.device)
+        .view(1, -1)
+        .expand(batch, -1)
+      )
 
     all_hidden_states = [] if return_hidden_states else None
     for layer_id, layer in enumerate(self.layers):
@@ -1406,16 +1484,16 @@ class Qwen35Model(nn.Module, WeightLoaderMixin):
             hidden_states, positions, forward_batch, self.active_state_pool
           )
         else:
-          hidden_states = layer.forward_engine(
-            hidden_states, positions, forward_batch, seq_slices
-          )
+          hidden_states = layer.forward_engine(hidden_states, positions, forward_batch, seq_slices)
 
     with stage("model::final_norm"):
       return self.norm(hidden_states)
 
 
 class Qwen35ForCausalLM(nn.Module, WeightLoaderMixin):
-  def __init__(self, config: Qwen35Config, device: torch.device, precision: torch.dtype = torch.bfloat16):
+  def __init__(
+    self, config: Qwen35Config, device: torch.device, precision: torch.dtype = torch.bfloat16
+  ):
     super().__init__()
     self.config = config
     self.device = device
@@ -1547,21 +1625,19 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
     self.decode_times_ms: list[float] = []
     # 层分类：full-attention 层占 paged KV，linear-attention 层占 conv/recurrent 状态。
     self.full_attention_layer_ids = list(config.full_attention_layer_ids)
-    self.linear_layer_ids = [
-      i for i, t in enumerate(config.layer_types) if t == "linear_attention"
-    ]
+    self.linear_layer_ids = [i for i, t in enumerate(config.layer_types) if t == "linear_attention"]
     # 引擎装配（LLMEngine）：状态快照池 + 页大小。为 None 时走自管模式。
     self.state_pool = None
     self.page_size = None
     # 快照采样间隔（页）：1 = 每个页边界都存，数值越大拷贝越省、复用粒度越粗。
-    self.snapshot_stride_pages = int(
-      os.environ.get("MINIINFER_HYBRID_SNAPSHOT_STRIDE_PAGES", "1")
-    )
+    self.snapshot_stride_pages = int(os.environ.get("MINIINFER_HYBRID_SNAPSHOT_STRIDE_PAGES", "1"))
     # 每个请求保留的最近快照数（见 _capture_state_snapshot）。
     self.snapshot_keep = int(os.environ.get("MINIINFER_HYBRID_SNAPSHOT_KEEP", "2"))
 
   # ------------------------------ 引擎装配 ------------------------------
-  def attach_engine_cache(self, state_pool, page_size: int, max_num_seqs: int | None = None) -> None:
+  def attach_engine_cache(
+    self, state_pool, page_size: int, max_num_seqs: int | None = None
+  ) -> None:
     """注入状态池：此后 forward 走引擎 paged KV + 快照复用路径。
 
     ``max_num_seqs`` 给出时额外分配**按槽位的 active 状态池**（G3）：运行态状态从
@@ -1677,7 +1753,12 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
     """
     if getattr(self, "_fla_warmed", False) or _fla_ops() is None or not torch.cuda.is_available():
       return
-    if os.environ.get("MINIINFER_HYBRID_FLA_WARMUP", "1").strip().lower() in ("0", "false", "off", "no"):
+    if os.environ.get("MINIINFER_HYBRID_FLA_WARMUP", "1").strip().lower() in (
+      "0",
+      "false",
+      "off",
+      "no",
+    ):
       # 调试/对照用：跳过预热（首个长 prefill 会承担 Triton JIT）。
       self._fla_warmed = True
       return
@@ -1755,8 +1836,7 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
       artifact_path = os.environ.get("MINIINFER_HYBRID_STATE_ARTIFACT", "").strip()
       if not artifact_path:
         raise ValueError(
-          "MINIINFER_HYBRID_STATE_COMPRESS=mixed46 needs "
-          "MINIINFER_HYBRID_STATE_ARTIFACT"
+          "MINIINFER_HYBRID_STATE_COMPRESS=mixed46 needs MINIINFER_HYBRID_STATE_ARTIFACT"
         )
       artifact = load_recovery_codec(
         artifact_path,
@@ -1895,9 +1975,7 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
     for rank, layer_id in enumerate(self.linear_layer_ids):
       layer_cache = cache[layer_id]
       if layer_cache.conv_state is None:
-        layer_cache.conv_state = torch.zeros_like(
-          self.state_pool.conv(slot, rank)
-        ).unsqueeze(0)
+        layer_cache.conv_state = torch.zeros_like(self.state_pool.conv(slot, rank)).unsqueeze(0)
       if layer_cache.recurrent_state is None:
         # 运行缓冲按**工作精度**分配（快照可能是 int8 存储，形状相同 dtype 不同）
         ref = self.state_pool.recurrent(slot, rank)
@@ -1906,7 +1984,7 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
         ).unsqueeze(0)
     recurrent, conv = self._working_state_lists(cache)
     cache.state_lineage_depth = max(
-      int(getattr(cache, 'state_lineage_depth', 0)), self.state_pool.load(slot, recurrent, conv)
+      int(getattr(cache, "state_lineage_depth", 0)), self.state_pool.load(slot, recurrent, conv)
     )
 
   def _capture_state_snapshot(self, cache: Qwen35Cache, req) -> None:
@@ -1935,7 +2013,8 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
     if any(t is None for t in recurrent) or any(t is None for t in conv):
       return
     slot = self.state_pool.snapshot(
-      recurrent, conv, source_depth=int(getattr(cache, 'state_lineage_depth', 0)))
+      recurrent, conv, source_depth=int(getattr(cache, "state_lineage_depth", 0))
+    )
     if slot is None:
       return
     self.state_pool.acquire(slot)
@@ -1968,9 +2047,7 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
         raise RuntimeError(
           "EXTEND forward batch 缺少 extend_seq_lens_cpu（引擎必须提供每序列长度才能切分扁平 input_ids）"
         )
-      prefix_lens = [
-        int(x) for x in (forward_batch.extend_prefix_lens_cpu or [0] * len(seg_lens))
-      ]
+      prefix_lens = [int(x) for x in (forward_batch.extend_prefix_lens_cpu or [0] * len(seg_lens))]
       start = 0
       for i, seg_len in enumerate(seg_lens):
         cache = self._state_for(pool_indices[i], int(reqs[i].req_id))
@@ -1978,14 +2055,16 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
         # from; the cache that holds the rebuilt state must carry the same depth or
         # the next capture publishes lossy bytes as exact (C2 lineage rule).
         cache.state_lineage_depth = max(
-          int(getattr(cache, 'state_lineage_depth', 0) or 0),
-          int(getattr(reqs[i], 'state_depth', 0) or 0),
+          int(getattr(cache, "state_lineage_depth", 0) or 0),
+          int(getattr(reqs[i], "state_depth", 0) or 0),
         )
         reuse_len = prefix_lens[i]
         actions = forward_batch.state_actions
         action = int(actions[i]) if actions is not None else (1 if reuse_len > 0 else 0)
         if action == 2 and cache.seq_len != reuse_len:
-          raise RuntimeError(f"req_id={reqs[i].req_id} chunk state is at {cache.seq_len}, expected {reuse_len}")
+          raise RuntimeError(
+            f"req_id={reqs[i].req_id} chunk state is at {cache.seq_len}, expected {reuse_len}"
+          )
         if action != 2 and cache.seq_len != reuse_len:
           # 运行缓冲与这批输入不对应：请求被 retract 后重跑（状态缓冲还在槽位上），
           # 或池槽位被复用。只能从零状态重建——若这个请求有状态快照，下面会用快照
@@ -2039,10 +2118,16 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
       for i, (_start, end, cache) in enumerate(seq_slices):
         cache.seq_len = prefix_lens[i] + seg_lens[i]
         self._capture_state_snapshot(cache, reqs[i])
-        if forward_batch.sample_row_indices_cpu is None or i in forward_batch.sample_row_indices_cpu:
+        if (
+          forward_batch.sample_row_indices_cpu is None or i in forward_batch.sample_row_indices_cpu
+        ):
           last_hidden.append(hidden[end - 1])
       with stage("model::lm_head"):
-        logits = self.lm_head(torch.stack(last_hidden, dim=0)) if last_hidden else hidden.new_empty((0, self.lm_head.weight.shape[0]))
+        logits = (
+          self.lm_head(torch.stack(last_hidden, dim=0))
+          if last_hidden
+          else hidden.new_empty((0, self.lm_head.weight.shape[0]))
+        )
     else:
       for i in range(len(pool_indices)):
         cache = self._state_for(pool_indices[i], int(reqs[i].req_id))
@@ -2055,11 +2140,9 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
               "retract 后重新 prefill，不能直接续 decode）"
             )
         seq_slices.append((i, i + 1, cache))
-      pooled = (
-        getattr(self.model, "active_state_pool", None) is not None
-        and os.environ.get("MINIINFER_HYBRID_POOLED_DECODE", "1").strip().lower()
-        not in ("0", "false", "off", "no")
-      )
+      pooled = getattr(self.model, "active_state_pool", None) is not None and os.environ.get(
+        "MINIINFER_HYBRID_POOLED_DECODE", "1"
+      ).strip().lower() not in ("0", "false", "off", "no")
       graph_out = None
       runner = self._decode_graph_runner
       if runner is not None and pooled:
@@ -2084,7 +2167,9 @@ class Qwen35ForCausalLMWithState(Qwen35ForCausalLM):
     return BaseModelOutput(logits=logits, last_hidden_state=None, hidden_states=None)
 
   # ------------------------------- forward ------------------------------
-  def _run_seq(self, ids_2d: torch.Tensor, pos_2d: torch.Tensor, cache: Qwen35Cache) -> torch.Tensor:
+  def _run_seq(
+    self, ids_2d: torch.Tensor, pos_2d: torch.Tensor, cache: Qwen35Cache
+  ) -> torch.Tensor:
     """单请求前向：``[1, L]`` token → ``[1, L, vocab]`` logits。"""
     hidden_states = self.model(input_ids=ids_2d, positions=pos_2d, cache=cache)
     with stage("model::lm_head"):

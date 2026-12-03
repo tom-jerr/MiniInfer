@@ -81,7 +81,8 @@ class Qwen3MoeSparseMoeBlock(nn.Module, WeightLoaderMixin):
         key = f"{prefix}.experts.{expert_id}.{which}.weight"
         if key in state_dict:
           self.experts.load_expert_weight(
-            expert_id, which,
+            expert_id,
+            which,
             self._to_device(state_dict[key], device, dtype),
             param_name="weight",
           )
@@ -109,10 +110,7 @@ class Qwen3MoeDecoderLayer(nn.Module, WeightLoaderMixin):
     is_dense = (
       layer_id < getattr(config, "first_k_dense_replace", 0)
       or layer_id in mlp_only_layers
-      or not (
-        getattr(config, "num_experts", 0) > 0
-        and (layer_id + 1) % decoder_sparse_step == 0
-      )
+      or not (getattr(config, "num_experts", 0) > 0 and (layer_id + 1) % decoder_sparse_step == 0)
     )
     self.is_moe = not is_dense
 
@@ -301,9 +299,7 @@ class Qwen3MoeForCausalLM(nn.Module, WeightLoaderMixin):
       static_last_token_indices = getattr(forward_batch, "last_token_indices", None)
       extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None) or []
       if static_last_token_indices is not None and hidden_states.dim() == 2:
-        hidden_states_for_logits = hidden_states.index_select(
-          0, static_last_token_indices
-        )
+        hidden_states_for_logits = hidden_states.index_select(0, static_last_token_indices)
       elif extend_lens:
         if hidden_states.dim() == 2:
           last_token_indices = []

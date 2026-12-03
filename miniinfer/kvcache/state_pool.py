@@ -20,6 +20,7 @@ import torch
 from miniinfer.utils import get_logger
 
 from . import packed_codec
+
 tier = None  # Legacy Rust TierDir removed; C++ L2 tier lands in Phase 3.
 from .tier_io import (
   KIND_STATE_SNAP,
@@ -100,7 +101,9 @@ class HybridStateSpec:
 
   @property
   def packed_scale_dtype(self) -> torch.dtype:
-    return self.recurrent_dtype if self.recurrent_scale_dtype is None else self.recurrent_scale_dtype
+    return (
+      self.recurrent_dtype if self.recurrent_scale_dtype is None else self.recurrent_scale_dtype
+    )
 
   @property
   def packed_bits(self) -> int:
@@ -144,7 +147,10 @@ class HybridStateSpec:
     cols = int(self.value_head_dim)
     cols_padded = cols + ((-cols) % group)
     base = {
-      "bits": bits, "group": group, "cols": cols, "cols_padded": cols_padded,
+      "bits": bits,
+      "group": group,
+      "cols": cols,
+      "cols_padded": cols_padded,
       "n_groups": cols_padded // group,
       "rows": self.num_value_heads * self.key_head_dim,
     }
@@ -184,13 +190,15 @@ class HybridStateSpec:
           "range": (start, byte_cursor),
           "bytes_per_row": per_row,
         }
-      layers.append({
-        "bits": tuple(int(x) for x in head_bits),
-        "clips": tuple(float(x) for x in head_clips),
-        "head_offsets": tuple(offsets),
-        "bit_groups": bit_groups,
-        "code_bytes": byte_cursor,
-      })
+      layers.append(
+        {
+          "bits": tuple(int(x) for x in head_bits),
+          "clips": tuple(float(x) for x in head_clips),
+          "head_offsets": tuple(offsets),
+          "bit_groups": bit_groups,
+          "code_bytes": byte_cursor,
+        }
+      )
     return {**base, "mixed": True, "layers": tuple(layers)}
 
   @property
@@ -204,13 +212,19 @@ class HybridStateSpec:
       if layout.get("mixed"):
         code_bytes = sum(layer["code_bytes"] for layer in layout["layers"])
         scale_bytes = (
-          self.num_layers * layout["rows"] * layout["n_groups"]
+          self.num_layers
+          * layout["rows"]
+          * layout["n_groups"]
           * torch.tensor([], dtype=self.packed_scale_dtype).element_size()
         )
         return code_bytes + scale_bytes + self.conv_elems * conv_itemsize
       rep = packed_codec.state_bytes(
-        self.num_layers, self.num_value_heads, self.key_head_dim, self.value_head_dim,
-        bits=layout["bits"], group=layout["group"],
+        self.num_layers,
+        self.num_value_heads,
+        self.key_head_dim,
+        self.value_head_dim,
+        bits=layout["bits"],
+        group=layout["group"],
         scale_dtype_bytes=torch.tensor([], dtype=self.packed_scale_dtype).element_size(),
         transform=self.recurrent_transform,
       )
@@ -244,8 +258,9 @@ def state_slot_tensors(spec, device_pool: "StatePool", slot: int):
     yield device_pool.conv(slot, layer)
 
 
-def state_slot_copies(source: torch.Tensor, device_pool: "StatePool",
-                      slot: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+def state_slot_copies(
+  source: torch.Tensor, device_pool: "StatePool", slot: int
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
   """``[(source_byte_slice, device_flat_uint8)]`` for one slot's layer views.
 
   The host side of a checkpoint is one flat byte range; the device side is one
@@ -259,21 +274,24 @@ def state_slot_copies(source: torch.Tensor, device_pool: "StatePool",
       continue
     flat = tensor.detach().reshape(-1).view(torch.uint8)
     nbytes = flat.numel()
-    copies.append((source[offset:offset + nbytes], flat))
+    copies.append((source[offset : offset + nbytes], flat))
     offset += nbytes
   return copies
 
 
-def state_slot_spill_copies(target: torch.Tensor, device_pool: "StatePool",
-                            slot: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+def state_slot_spill_copies(
+  target: torch.Tensor, device_pool: "StatePool", slot: int
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
   """``[(device_flat_uint8, host_byte_slice)]`` for a D2H checkpoint spill.
 
   Keep the direction in the tuple contract.  Reusing the restore tuple order at
   the production spill call site once turned D2H into H2D while all byte counts
   and completion events still looked valid.
   """
-  return [(device_source, host_target) for host_target, device_source in
-          state_slot_copies(target, device_pool, slot)]
+  return [
+    (device_source, host_target)
+    for host_target, device_source in state_slot_copies(target, device_pool, slot)
+  ]
 
 
 class StateHostPool:
@@ -479,7 +497,9 @@ class StateHostPool:
   def free_slots(self) -> int:
     """可立即被新快照使用的槽：从未发出的，加上当前无引用的。"""
     unreferenced = sum(
-      1 for slot in self._objects if self._refcount.get(slot, 0) == 0
+      1
+      for slot in self._objects
+      if self._refcount.get(slot, 0) == 0
       and slot not in self._pending_commit
       and self._arena.reusable(self._extents[slot])
     )
@@ -493,8 +513,9 @@ class StateHostPool:
     """按 spill/restore 的固定顺序产出 (tensor|None)：每层 recurrent, scale, conv。"""
     return state_slot_tensors(self.spec, device_pool, device_slot)
 
-  def _copy_from_device_slot(self, device_pool: "StatePool", device_slot: int,
-                             dst: torch.Tensor) -> int:
+  def _copy_from_device_slot(
+    self, device_pool: "StatePool", device_slot: int, dst: torch.Tensor
+  ) -> int:
     offset = 0
     for tensor in self._iter_layer_tensors(device_pool, device_slot):
       if tensor is None:
@@ -515,8 +536,9 @@ class StateHostPool:
       or getattr(self.transfers, "lease_authority", None) is not None
     )
 
-  def _spill_slices(self, device_pool: "StatePool", device_slot: int,
-                    dst: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+  def _spill_slices(
+    self, device_pool: "StatePool", device_slot: int, dst: torch.Tensor
+  ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """D2H 拷贝清单 ``[(device_flat, host_slice)]``——与 ``_copy_from_device_slot`` 同布局。"""
     copies = []
     offset = 0
@@ -531,8 +553,9 @@ class StateHostPool:
       raise RuntimeError(f"快照写了 {offset} 字节，超过槽容量 {self.slot_bytes}")
     return copies
 
-  def _restore_slices(self, src: torch.Tensor, device_pool: "StatePool",
-                      device_slot: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+  def _restore_slices(
+    self, src: torch.Tensor, device_pool: "StatePool", device_slot: int
+  ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """H2D 拷贝清单 ``[(host_slice, device_flat)]``。"""
     return state_slot_copies(src, device_pool, device_slot)
 
@@ -604,8 +627,11 @@ class StateHostPool:
       if entry.failed or entry.ticket is None:
         raise RuntimeError("state spill submission failed; drain_spills before reuse")
       ticket = entry.ticket
-      if (entry.transfer_done or ticket.done
-          or (ticket.finish_event is not None and bool(ticket.finish_event.query()))):
+      if (
+        entry.transfer_done
+        or ticket.done
+        or (ticket.finish_event is not None and bool(ticket.finish_event.query()))
+      ):
         landed.append(slot)
     for slot in landed:
       self._complete_commit(slot)
@@ -614,17 +640,21 @@ class StateHostPool:
   def transfer_stats(self) -> dict:
     """给 `[diag]` 那一行用的账本（默认路径全 0）。"""
     return {
-      "async": bool(getattr(self.transfers,"enabled",False)),
+      "async": bool(getattr(self.transfers, "enabled", False)),
       "pending": self.pending_commits(),
       "deferred": self.deferred_commits,
       "waits": self.commit_waits,
     }
 
-  def _copy_to_device_slot(self, src: torch.Tensor, device_pool: "StatePool",
-                          device_slot: int) -> None:
-    if self.transfers is not None and getattr(self.transfers,"lease_authority",None) is not None:
-      ticket = self.transfers.submit_h2d(self._restore_slices(src,device_pool,device_slot),
-                                       fence=self.transfers.fence(),tag="state-restore")
+  def _copy_to_device_slot(
+    self, src: torch.Tensor, device_pool: "StatePool", device_slot: int
+  ) -> None:
+    if self.transfers is not None and getattr(self.transfers, "lease_authority", None) is not None:
+      ticket = self.transfers.submit_h2d(
+        self._restore_slices(src, device_pool, device_slot),
+        fence=self.transfers.fence(),
+        tag="state-restore",
+      )
       self.transfers.wait(ticket)  # this API promises ready state on return
       return
     offset = 0
@@ -636,19 +666,28 @@ class StateHostPool:
       flat.copy_(src[offset : offset + nbytes])
       offset += nbytes
 
-  def _copy_into_targets(self, src: torch.Tensor, recurrent: list[torch.Tensor],
-                         conv: list[torch.Tensor], *, validate: bool = True) -> None:
+  def _copy_into_targets(
+    self,
+    src: torch.Tensor,
+    recurrent: list[torch.Tensor],
+    conv: list[torch.Tensor],
+    *,
+    validate: bool = True,
+  ) -> None:
     """把整份字节拷进任意目标张量（运行缓冲）。``validate`` 校验 dtype 字节数。"""
     if len(recurrent) != self.spec.num_layers or len(conv) != self.spec.num_layers:
       raise ValueError(
         f"expected {self.spec.num_layers} layer states, got {len(recurrent)}/{len(conv)}"
       )
     rec_bytes = (
-      self.spec.num_value_heads * self.spec.key_head_dim * self.spec.value_head_dim
+      self.spec.num_value_heads
+      * self.spec.key_head_dim
+      * self.spec.value_head_dim
       * torch.tensor([], dtype=self.spec.recurrent_dtype).element_size()
     )
     conv_bytes = (
-      self.spec.conv_dim * self.spec.conv_kernel
+      self.spec.conv_dim
+      * self.spec.conv_kernel
       * torch.tensor([], dtype=self.spec.conv_dtype).element_size()
     )
     offset = 0
@@ -665,13 +704,15 @@ class StateHostPool:
           raise ValueError(
             f"目标字节数 {nbytes} != spec {expected}（dtype 用错会越界读写，必须显式报错）"
           )
-        copies.append((src[offset : offset + nbytes],flat))
+        copies.append((src[offset : offset + nbytes], flat))
         offset += nbytes
-    if self.transfers is not None and getattr(self.transfers,"lease_authority",None) is not None:
-      ticket = self.transfers.submit_h2d(copies,fence=self.transfers.fence(),tag="state-restore-into")
+    if self.transfers is not None and getattr(self.transfers, "lease_authority", None) is not None:
+      ticket = self.transfers.submit_h2d(
+        copies, fence=self.transfers.fence(), tag="state-restore-into"
+      )
       self.transfers.wait(ticket)
     else:
-      for source,target in copies:
+      for source, target in copies:
         target.copy_(source)
 
   def _quant_code(self) -> int:
@@ -709,7 +750,8 @@ class StateHostPool:
     rec_elems = self.spec.num_value_heads * self.spec.key_head_dim * self.spec.value_head_dim
     scale_elems = self.spec.num_value_heads * self.spec.key_head_dim
     conv_bytes = (
-      self.spec.conv_dim * self.spec.conv_kernel
+      self.spec.conv_dim
+      * self.spec.conv_kernel
       * torch.tensor([], dtype=self.spec.conv_dtype).element_size()
     )
     offset = 0
@@ -768,8 +810,13 @@ class StateHostPool:
     return host_slot
 
   def _copy_or_submit_spill(
-    self, device_pool: "StatePool", device_slot: int, dst: torch.Tensor,
-    host_slot: int, key: int | None, tokens: int,
+    self,
+    device_pool: "StatePool",
+    device_slot: int,
+    dst: torch.Tensor,
+    host_slot: int,
+    key: int | None,
+    tokens: int,
   ) -> None:
     """同一条 spill 的两种搬法：默认同步拷贝；开异步时提交 D2H 并把 commit 延后。
 
@@ -797,7 +844,8 @@ class StateHostPool:
     try:
       entry.ticket = self.transfers.submit_d2h(
         self._spill_slices(device_pool, device_slot, dst),
-        fence=self.transfers.fence(), tag="state-spill",
+        fence=self.transfers.fence(),
+        tag="state-spill",
       )
     except BaseException:
       # TransferEngine may already own a partially enqueued ticket. Neither
@@ -813,10 +861,11 @@ class StateHostPool:
     """把主机槽整份拷回设备槽（H2D）；int8 布局先逐层解量化。"""
     self._ensure_ready(host_slot)
     if self.slot_layout(host_slot) == "int8":
-      recurrent = [device_pool.recurrent(device_slot, layer)
-                   for layer in range(self.spec.num_layers)]
+      recurrent = [
+        device_pool.recurrent(device_slot, layer) for layer in range(self.spec.num_layers)
+      ]
       conv = [device_pool.conv(device_slot, layer) for layer in range(self.spec.num_layers)]
-      self._restore_dequant_leased(host_slot,recurrent,conv)
+      self._restore_dequant_leased(host_slot, recurrent, conv)
       self.restores += 1
       return
     self._copy_to_device_slot(self._arena.view(self._extents[host_slot]), device_pool, device_slot)
@@ -840,20 +889,23 @@ class StateHostPool:
     self._ensure_ready(host_slot)
     if self.slot_layout(host_slot) == "int8":
       # 逐对象压缩过的槽：先解量化回 fp，再进运行缓冲（目标本身是 fp）
-      self._restore_dequant_leased(host_slot,recurrent,conv)
+      self._restore_dequant_leased(host_slot, recurrent, conv)
       self.restores += 1
       return
     self._copy_into_targets(self._arena.view(self._extents[host_slot]), recurrent, conv)
     self.restores += 1
 
   def _restore_dequant_leased(self, host_slot, recurrent, conv):
-    if self.transfers is None or getattr(self.transfers,"lease_authority",None) is None:
-      self._dequant_slot_into(host_slot,recurrent,conv)
+    if self.transfers is None or getattr(self.transfers, "lease_authority", None) is None:
+      self._dequant_slot_into(host_slot, recurrent, conv)
       return
     source = self._arena.view(self._extents[host_slot])
-    targets = [tensor for tensor in recurrent+conv if tensor is not None]
-    self.transfers.run_leased('h2d',[(source,target) for target in targets],
-                             lambda: self._dequant_slot_into(host_slot,recurrent,conv))
+    targets = [tensor for tensor in recurrent + conv if tensor is not None]
+    self.transfers.run_leased(
+      "h2d",
+      [(source, target) for target in targets],
+      lambda: self._dequant_slot_into(host_slot, recurrent, conv),
+    )
 
   # ------------------------------------------------------------------ L3（flash）
   def flash_available(self) -> bool:
@@ -981,8 +1033,12 @@ class StateHostPool:
   ) -> tuple[int, int]:
     """Admit a fresh identity; duplicates never mutate an existing copy."""
     object_id, _backend, _offset = self._dir.admit(
-      self._dir_key(object_key, backend), tier.KIND_STATE, int(tokens), nbytes,
-      self._quant_code(), has_scale=(self._quant_code() == tier.QUANT_INT8),
+      self._dir_key(object_key, backend),
+      tier.KIND_STATE,
+      int(tokens),
+      nbytes,
+      self._quant_code(),
+      has_scale=(self._quant_code() == tier.QUANT_INT8),
       backend=None if (backend == tier.FLASH and self._flash_is_host_backend()) else backend,
     )
     if commit:
@@ -1032,16 +1088,18 @@ class StateHostPool:
         pass  # 还被别的引用钉着：字节已归句柄表，目录条目留给后续回收
 
   # ------------------------------------------------------------ 五动作（策略）
-  def plan_for_slot(self, slot: int, *, prefill_tps: float, margin: float,
-                    compress_watermark: float) -> str | None:
+  def plan_for_slot(
+    self, slot: int, *, prefill_tps: float, margin: float, compress_watermark: float
+  ) -> str | None:
     """目录给这个 L2 对象的裁决（retain/compress/recompute/discard）。"""
     entry = self._objects.get(slot)
     if entry is None:
       return None
     return str(self._dir.plan(entry[0], prefill_tps, margin, compress_watermark))
 
-  def plan_for_flash(self, handle: int, *, prefill_tps: float, margin: float,
-                     compress_watermark: float) -> str | None:
+  def plan_for_flash(
+    self, handle: int, *, prefill_tps: float, margin: float, compress_watermark: float
+  ) -> str | None:
     entry = self._flash_objects.get(handle)
     if entry is None:
       return None
@@ -1103,7 +1161,9 @@ class StateHostPool:
       if handle in self._flash_pins:
         continue  # 被节点引用：剪枝/淘汰都动不了（句柄会悬空）
       verdict = self.plan_for_flash(
-        handle, prefill_tps=prefill_tps, margin=margin,
+        handle,
+        prefill_tps=prefill_tps,
+        margin=margin,
         compress_watermark=compress_watermark,
       )
       if verdict in ("recompute", "discard"):
@@ -1238,7 +1298,8 @@ class StatePool:
     self.device = device
     if spec.recurrent_store not in ("none", "int8", "packed6", "packed4", "mixed46"):
       raise ValueError(
-        f"未知 recurrent_store={spec.recurrent_store!r}（可选 none/int8/packed6/packed4/mixed46）")
+        f"未知 recurrent_store={spec.recurrent_store!r}（可选 none/int8/packed6/packed4/mixed46）"
+      )
     packed_layout = spec.packed_layout()
     if packed_layout is not None and views is not None:
       # The unified pool cuts fixed byte views per slot; a packed snapshot has a
@@ -1247,12 +1308,14 @@ class StatePool:
       # so refuse instead of handing out a wrong view.
       raise ValueError(
         "packed recurrent stores need the independent state pool: run with "
-        "MINIINFER_UNIFIED_POOL=0 (unified-pool packed views are not implemented)")
+        "MINIINFER_UNIFIED_POOL=0 (unified-pool packed views are not implemented)"
+      )
     self._packed_layout = packed_layout
-    self._hadamard = (packed_codec.hadamard(spec.value_head_dim, device=device,
-                                            dtype=torch.float32)
-                      if packed_layout is not None and spec.recurrent_transform == "hadamard"
-                      else None)
+    self._hadamard = (
+      packed_codec.hadamard(spec.value_head_dim, device=device, dtype=torch.float32)
+      if packed_layout is not None and spec.recurrent_transform == "hadamard"
+      else None
+    )
     if views is not None:
       # 统一池：状态张量是缓冲区高端区域的视图（本池不再自己分配）
       self._recurrent = list(views["recurrent"])
@@ -1261,15 +1324,19 @@ class StatePool:
     elif packed_layout is not None:
       if packed_layout.get("mixed"):
         self._recurrent = [
-          torch.zeros((packed_layout["layers"][layer]["code_bytes"],),
-                      dtype=torch.uint8, device=device)
+          torch.zeros(
+            (packed_layout["layers"][layer]["code_bytes"],), dtype=torch.uint8, device=device
+          )
           for _slot in range(num_slots)
           for layer in range(spec.num_layers)
         ]
       else:
         self._recurrent = [
-          torch.zeros((packed_layout["rows"], packed_layout["bytes_per_row"]),
-                      dtype=torch.uint8, device=device)
+          torch.zeros(
+            (packed_layout["rows"], packed_layout["bytes_per_row"]),
+            dtype=torch.uint8,
+            device=device,
+          )
           for _ in range(num_slots * spec.num_layers)
         ]
     else:
@@ -1297,8 +1364,11 @@ class StatePool:
         ]
     elif packed_layout is not None:
       self._recurrent_scale = [
-        torch.zeros((packed_layout["rows"], packed_layout["n_groups"]),
-                    dtype=spec.packed_scale_dtype, device=device)
+        torch.zeros(
+          (packed_layout["rows"], packed_layout["n_groups"]),
+          dtype=spec.packed_scale_dtype,
+          device=device,
+        )
         for _ in range(num_slots * spec.num_layers)
       ]
     else:
@@ -1309,15 +1379,13 @@ class StatePool:
         raise ValueError("views['conv'] 长度与槽位/层数不匹配")
     else:
       self._conv = [
-        torch.zeros(
-          (spec.conv_dim, spec.conv_kernel), dtype=spec.conv_dtype, device=device
-        )
+        torch.zeros((spec.conv_dim, spec.conv_kernel), dtype=spec.conv_dtype, device=device)
         for _ in range(num_slots * spec.num_layers)
       ]
     #: 0 = every byte in this store is the exact working precision; 1 = the
     #: snapshot codec is lossy (int8/packed), so anything derived from a restored
     #: slot inherits that depth. Re-encoding to a wider container never resets it.
-    self.codec_depth = 1 if (packed_layout is not None or spec.recurrent_store == 'int8') else 0
+    self.codec_depth = 1 if (packed_layout is not None or spec.recurrent_store == "int8") else 0
     self._refcount = [0] * num_slots
     self.slot_depth = [-1] * num_slots
     #: Optional `(slot, depth) -> None` sink. The engine points it at the ledger
@@ -1419,9 +1487,12 @@ class StatePool:
   @property
   def free_slots(self) -> int:
     """Slots a new snapshot can use right now (never used, or evictable)."""
-    return sum(1 for slot in range(self.num_slots)
-               if (not self._in_use[slot] or self._refcount[slot] == 0)
-               and (self.lease_authority is None or self.lease_authority.reusable_slot(self, slot)))
+    return sum(
+      1
+      for slot in range(self.num_slots)
+      if (not self._in_use[slot] or self._refcount[slot] == 0)
+      and (self.lease_authority is None or self.lease_authority.reusable_slot(self, slot))
+    )
 
   # -- payload access ------------------------------------------------------
 
@@ -1444,7 +1515,9 @@ class StatePool:
     freed = 0
     while freed < max(int(count), 0) and self.num_slots - 1 - freed >= 0:
       slot = self.num_slots - 1 - freed
-      if slot in live or (self.lease_authority is not None and not self.lease_authority.reusable_slot(self, slot)):
+      if slot in live or (
+        self.lease_authority is not None and not self.lease_authority.reusable_slot(self, slot)
+      ):
         break
       freed += 1
     freed = min(freed, max(self.num_slots - 1, 0))
@@ -1487,11 +1560,7 @@ class StatePool:
     state_fp32 = state.to(torch.float32)
     amax = state_fp32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
     scale = (amax / cls.QMAX).to(scale_dtype)
-    q = (
-      torch.round(state_fp32 / scale.to(torch.float32))
-      .clamp(-cls.QMAX, cls.QMAX)
-      .to(torch.int8)
-    )
+    q = torch.round(state_fp32 / scale.to(torch.float32)).clamp(-cls.QMAX, cls.QMAX).to(torch.int8)
     return q, scale
 
   @classmethod
@@ -1520,31 +1589,45 @@ class StatePool:
           layer_layout = packed["layers"][layer]
           code_target = self.recurrent(slot, layer)
           scale_target = self.recurrent_scale(slot, layer).reshape(
-            self.spec.num_value_heads, self.spec.key_head_dim, packed["n_groups"])
+            self.spec.num_value_heads, self.spec.key_head_dim, packed["n_groups"]
+          )
           for bits, bit_group in layer_layout["bit_groups"].items():
             heads = bit_group["heads"]
             if not heads:
               continue
             head_index = torch.tensor(heads, dtype=torch.long, device=state.device)
             selected = state.index_select(0, head_index)
-            clips = torch.tensor(
-              [layer_layout["clips"][head] for head in heads],
-              dtype=torch.float32,
-              device=state.device,
-            ).repeat_interleave(self.spec.key_head_dim).reshape(-1, 1, 1)
+            clips = (
+              torch.tensor(
+                [layer_layout["clips"][head] for head in heads],
+                dtype=torch.float32,
+                device=state.device,
+              )
+              .repeat_interleave(self.spec.key_head_dim)
+              .reshape(-1, 1, 1)
+            )
             enc, scale, _cols = packed_codec.encode_rows(
               selected.reshape(-1, self.spec.value_head_dim),
-              bits, group=packed["group"], symmetric=True,
-              scale_dtype=self.spec.packed_scale_dtype, amax_scale=clips)
+              bits,
+              group=packed["group"],
+              symmetric=True,
+              scale_dtype=self.spec.packed_scale_dtype,
+              amax_scale=clips,
+            )
             start, end = bit_group["range"]
             code_target[start:end].copy_(enc.reshape(-1))
-            scale_target.index_copy_(0, head_index, scale.reshape(
-              len(heads), self.spec.key_head_dim, packed["n_groups"]))
+            scale_target.index_copy_(
+              0, head_index, scale.reshape(len(heads), self.spec.key_head_dim, packed["n_groups"])
+            )
         else:
           rows = state.reshape(packed["rows"], self.spec.value_head_dim)
           enc, scale, _cols = packed_codec.encode_rows(
-            rows, packed["bits"], group=packed["group"], symmetric=True,
-            scale_dtype=self.spec.packed_scale_dtype)
+            rows,
+            packed["bits"],
+            group=packed["group"],
+            symmetric=True,
+            scale_dtype=self.spec.packed_scale_dtype,
+          )
           self.recurrent(slot, layer).copy_(enc)
           self.recurrent_scale(slot, layer).copy_(scale)
       elif self._recurrent_scale is None:
@@ -1568,7 +1651,8 @@ class StatePool:
           layer_layout = packed["layers"][layer]
           code_source = self.recurrent(slot, layer)
           scale_source = self.recurrent_scale(slot, layer).reshape(
-            self.spec.num_value_heads, self.spec.key_head_dim, packed["n_groups"])
+            self.spec.num_value_heads, self.spec.key_head_dim, packed["n_groups"]
+          )
           decoded = torch.empty(
             (self.spec.num_value_heads, self.spec.key_head_dim, packed["cols"]),
             dtype=torch.float32,
@@ -1581,24 +1665,32 @@ class StatePool:
             head_index = torch.tensor(heads, dtype=torch.long, device=code_source.device)
             start, end = bit_group["range"]
             encoded = code_source[start:end].reshape(
-              len(heads) * self.spec.key_head_dim, bit_group["bytes_per_row"])
+              len(heads) * self.spec.key_head_dim, bit_group["bytes_per_row"]
+            )
             head_scales = scale_source.index_select(0, head_index).reshape(
-              len(heads) * self.spec.key_head_dim, packed["n_groups"])
+              len(heads) * self.spec.key_head_dim, packed["n_groups"]
+            )
             values = packed_codec.decode_rows(
-              encoded, head_scales, bits, packed["cols_padded"], packed["cols"],
-              dtype=torch.float32).reshape(
-                len(heads), self.spec.key_head_dim, packed["cols"])
+              encoded, head_scales, bits, packed["cols_padded"], packed["cols"], dtype=torch.float32
+            ).reshape(len(heads), self.spec.key_head_dim, packed["cols"])
             decoded.index_copy_(0, head_index, values)
           rows = decoded.reshape(packed["rows"], packed["cols"])
         else:
           rows = packed_codec.decode_rows(
-            self.recurrent(slot, layer), self.recurrent_scale(slot, layer),
-            packed["bits"], packed["cols_padded"], packed["cols"], dtype=torch.float32)
+            self.recurrent(slot, layer),
+            self.recurrent_scale(slot, layer),
+            packed["bits"],
+            packed["cols_padded"],
+            packed["cols"],
+            dtype=torch.float32,
+          )
         if self._hadamard is not None:
           rows = rows @ self._hadamard.t()
-        recurrent[layer].copy_(rows.reshape(
-          self.spec.num_value_heads, self.spec.key_head_dim, self.spec.value_head_dim
-        ).to(recurrent[layer].dtype))
+        recurrent[layer].copy_(
+          rows.reshape(
+            self.spec.num_value_heads, self.spec.key_head_dim, self.spec.value_head_dim
+          ).to(recurrent[layer].dtype)
+        )
       elif self._recurrent_scale is None:
         recurrent[layer].copy_(self.recurrent(slot, layer))
       else:
@@ -1613,8 +1705,9 @@ class StatePool:
     self._report_depth(slot)
     return self.lineage_depth(slot)
 
-  def snapshot(self, recurrent: list[torch.Tensor], conv: list[torch.Tensor],
-               *, source_depth: int = 0) -> int | None:
+  def snapshot(
+    self, recurrent: list[torch.Tensor], conv: list[torch.Tensor], *, source_depth: int = 0
+  ) -> int | None:
     """Save a working state into a fresh slot, or None when the pool is full.
 
     `source_depth` is the lineage depth of the state being copied (0 = exact).
@@ -1671,7 +1764,7 @@ class StatePool:
       "pruned_by_plan": None if host is None else host.pruned_by_plan,
       "compressed": None if host is None else host.compressed,
       # 异步传输（SGLang 式 ack 排水）：在飞/已提交/命中等待/释放受阻
-      "async_transfer": None if host is None else bool(getattr(host.transfers,"enabled",False)),
+      "async_transfer": None if host is None else bool(getattr(host.transfers, "enabled", False)),
       "commit_pending": None if host is None else host.pending_commits(),
       "commit_deferred": None if host is None else host.deferred_commits,
       "commit_waits": None if host is None else host.commit_waits,

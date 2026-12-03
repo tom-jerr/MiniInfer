@@ -11,16 +11,16 @@ KV Cache Manager 单元测试
 
 import pytest
 import torch
-from miniinfer.scheduler.scheduler_batch import Req, ScheduledBatch
+
+from miniinfer.kvcache.kv_cache_manager import KVCacheManager
 from miniinfer.kvcache.memory_pool import (
-  TokenAllocator,
-  RequestPool,
   MHAKVCacheStorage,
   PagedTokenAllocator,
+  RequestPool,
+  TokenAllocator,
 )
 from miniinfer.kvcache.radix_cache import RadixCache
-from miniinfer.kvcache.kv_cache_manager import KVCacheManager
-
+from miniinfer.scheduler.scheduler_batch import Req, ScheduledBatch
 
 # ============== 测试配置 ==============
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"

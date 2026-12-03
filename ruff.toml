@@ -1,19 +1,9 @@
-# Ruff configuration file
-# See https://docs.astral.sh/ruff/configuration/
-
-# 目标 Python 版本
+# Ruff configuration (Google Python Style: 2-space indent, double quotes, Google docstrings)
 target-version = "py310"
-
-# 每行最大字符数
 line-length = 100
-
-# 缩进宽度
 indent-width = 2
 
-# 要检查的文件
 extend-include = ["*.ipynb"]
-
-# 要排除的文件和目录
 extend-exclude = [
     "__pycache__",
     "*.pyc",
@@ -25,21 +15,25 @@ extend-exclude = [
     "build",
     "dist",
     "*.egg-info",
+    ".research",
+    "third_party",
 ]
 
 [format]
-# 使用双引号
 quote-style = "double"
-
-# 缩进使用空格
 indent-style = "space"
-
-# 跳过魔术尾随逗号
 skip-magic-trailing-comma = false
-
-# 自动检测行尾
-line-ending = "auto"
-
-# 文档字符串格式化
+line-ending = "lf"
 docstring-code-format = true
 docstring-code-line-length = 80
+
+[lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[lint.isort]
+known-first-party = ["miniinfer", "kernels"]
+combine-as-imports = true
+
+[lint.pydocstyle]
+convention = "google"

@@ -164,7 +164,9 @@ class HostExtentArena:
     want = align_up(int(nbytes), self.align)
     for index, (offset, run_bytes) in enumerate(self._free):
       if run_bytes >= want:
-        if self.lease_authority is not None and not self.lease_authority.reusable([self._buffer[offset:offset + want]]):
+        if self.lease_authority is not None and not self.lease_authority.reusable(
+          [self._buffer[offset : offset + want]]
+        ):
           continue
         self._free.pop(index)
         if run_bytes > want:
@@ -226,9 +228,7 @@ class HostExtentArena:
     return self.lease_authority is None or self.lease_authority.reusable([self.view(extent)])
 
   # ------------------------------------------------------------------- view
-  def view(
-    self, extent: Extent, offset: int = 0, nbytes: int | None = None
-  ) -> torch.Tensor:
+  def view(self, extent: Extent, offset: int = 0, nbytes: int | None = None) -> torch.Tensor:
     """A writable view into the extent (byte range)."""
     base, size = self.extent_bounds(extent)
     length = size - offset if nbytes is None else int(nbytes)
@@ -538,9 +538,7 @@ class FlashExtentStore:
           fields = dict(zip(_HEADER_FIELDS, _HEADER.unpack(head), strict=True))
           if fields["magic"] != MAGIC or fields["version"] != VERSION:
             break
-          total = (
-            _HEADER.size + fields["n_pages"] * _HASH.size + _CRC.size + fields["nbytes"]
-          )
+          total = _HEADER.size + fields["n_pages"] * _HASH.size + _CRC.size + fields["nbytes"]
           if offset + total > size:
             break
           handle.seek(offset)

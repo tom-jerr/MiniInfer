@@ -17,7 +17,7 @@ VENV_BIN="${MINIINFER_VENV_BIN:-$ROOT/.venv/bin}"
 PYTHON="${PYTHON:-$VENV_BIN/python}"
 PYTEST="${PYTEST:-$VENV_BIN/pytest}"
 RUFF="${RUFF:-$VENV_BIN/ruff}"
-BUILD_DIR="${MINIINFER_CPP_BUILD_DIR:-$ROOT/build/cpp_scheduler}"
+BUILD_DIR="${MINIINFER_CPP_BUILD_DIR:-$ROOT/build/cpp}"
 
 MODE="${1:---fast}"
 case "$MODE" in
@@ -71,35 +71,54 @@ run_fast() {
   if [[ -x "$RUFF" ]]; then
     "$RUFF" check \
       "$ROOT/miniinfer/engine/cpp_control_plane.py" \
-      "$ROOT/tests/test_cpp_scheduler.py" \
-      "$ROOT/tests/test_cpp_engine_e2e.py"
+      "$ROOT/miniinfer/engine/cpp_detokenizer.py" \
+      "$ROOT/miniinfer/server/cpp_http_server.py" \
+      "$ROOT/miniinfer/server/cpp_frontend.py" \
+      "$ROOT/tests/csrc/test_cpp_scheduler.py" \
+      "$ROOT/tests/csrc/test_cpp_tokenizer_and_server.py" \
+      "$ROOT/tests/csrc/test_cpp_frontend.py" \
+      "$ROOT/tests/csrc/test_cpp_engine_e2e.py"
   fi
   echo "OK: hygiene gates passed."
 
   step "Gate 2/3: C++20 build + zero-libtorch check + ASAN/UBSAN unit & fuzz suite"
-  cmake -S "$ROOT/csrc/scheduler" -B "$BUILD_DIR" -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  CXX_COMPILER="${CXX:-$(command -v clang++ || command -v g++)}"
+  cmake -S "$ROOT/csrc" -B "$BUILD_DIR" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER="$CXX_COMPILER" \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DPython3_EXECUTABLE="$PYTHON" >/dev/null
-  cmake --build "$BUILD_DIR"
+  cmake --build "$BUILD_DIR" --parallel "${MINIINFER_BUILD_JOBS:-4}"
+  ln -sf "$BUILD_DIR/compile_commands.json" "$ROOT/compile_commands.json"
 
-  SO_FILE="$(ls "$BUILD_DIR"/miniinfer_scheduler*.so | head -n 1)"
-  if [[ -z "$SO_FILE" ]]; then
-    echo "FAIL: miniinfer_scheduler*.so not built in $BUILD_DIR" >&2
-    exit 1
-  fi
-  if ldd "$SO_FILE" | grep -i "libtorch" >/dev/null 2>&1; then
-    echo "FAIL: $SO_FILE must NOT link libtorch.so!" >&2
-    ldd "$SO_FILE" | grep -i "libtorch" >&2
-    exit 1
-  fi
-  echo "OK: $(basename "$SO_FILE") has zero libtorch linkage."
+  MODS=(miniinfer_scheduler miniinfer_tokenizer miniinfer_server miniinfer_frontend)
+  for mod in "${MODS[@]}"; do
+    SO_FILE="$(ls "$BUILD_DIR"/${mod}*.so | head -n 1)"
+    if [[ -z "$SO_FILE" ]]; then
+      echo "FAIL: ${mod}*.so not built in $BUILD_DIR" >&2
+      exit 1
+    fi
+    if ldd "$SO_FILE" | grep -i "libtorch" >/dev/null 2>&1; then
+      echo "FAIL: $SO_FILE must NOT link libtorch.so!" >&2
+      ldd "$SO_FILE" | grep -i "libtorch" >&2
+      exit 1
+    fi
+    echo "OK: $(basename "$SO_FILE") has zero libtorch linkage."
+  done
 
-  ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
-  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-    "$BUILD_DIR/miniinfer_scheduler_tests"
+  for bin in miniinfer_scheduler_tests miniinfer_tokenizer_tests miniinfer_server_tests miniinfer_frontend_tests; do
+    ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+    UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+      "$BUILD_DIR/$bin"
+  done
 
   step "Gate 3/3: Python pybind11 binding & control-plane contract tests (CPU)"
-  "$PYTEST" -q "$ROOT/tests/test_cpp_scheduler.py"
+  PYTESTS=(
+    "$ROOT/tests/csrc/test_cpp_scheduler.py"
+    "$ROOT/tests/csrc/test_cpp_tokenizer_and_server.py"
+    "$ROOT/tests/csrc/test_cpp_frontend.py"
+  )
+  "$PYTEST" -q "${PYTESTS[@]}"
 }
 
 run_gpu() {

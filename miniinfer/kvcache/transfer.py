@@ -58,7 +58,11 @@ class TransferEngine:
   """两条专用流 + ack 事件的 H2D/D2H 引擎（SGLang `L2Transfer` 的最小对齐实现）。"""
 
   def __init__(
-    self, device: str = "cuda", *, enabled: bool | None = None, producer_stream=None,
+    self,
+    device: str = "cuda",
+    *,
+    enabled: bool | None = None,
+    producer_stream=None,
     lease_authority=None,
     lazy_streams: bool = False,
   ) -> None:
@@ -81,9 +85,13 @@ class TransferEngine:
       self.d2h_stream = None
       self.h2d_stream = None
     self.stats = {
-      "d2h_submitted": 0, "h2d_submitted": 0,
-      "d2h_bytes": 0, "h2d_bytes": 0,
-      "waits": 0, "polls": 0, "fences": 0,
+      "d2h_submitted": 0,
+      "h2d_submitted": 0,
+      "d2h_bytes": 0,
+      "h2d_bytes": 0,
+      "waits": 0,
+      "polls": 0,
+      "fences": 0,
     }
     self._pending: list[TransferTicket] = []
 
@@ -162,8 +170,13 @@ class TransferEngine:
       # Bind the producer claim before any lease/stream state exists: an
       # unrecorded external producer must fail here, not after bytes moved.
       self.lease_authority.validate_producers(copies, fence)
-    ticket = TransferTicket(kind=kind, tag=tag, slices=len(copies), _copies=copies,
-      nbytes=sum(int(src.numel()) * int(src.element_size()) for src, _ in copies))
+    ticket = TransferTicket(
+      kind=kind,
+      tag=tag,
+      slices=len(copies),
+      _copies=copies,
+      nbytes=sum(int(src.numel()) * int(src.element_size()) for src, _ in copies),
+    )
     # Stream/event construction happens before lease acquisition. Once a lease
     # exists, register its ticket before any operation can partially enqueue.
     if self.enabled:
@@ -245,9 +258,7 @@ class TransferEngine:
     finished: list[TransferTicket] = []
     remaining: list[TransferTicket] = []
     for ticket in self._pending:
-      done = ticket.done or (
-        ticket.finish_event is not None and bool(ticket.finish_event.query())
-      )
+      done = ticket.done or (ticket.finish_event is not None and bool(ticket.finish_event.query()))
       if done and (limit is None or len(finished) < limit):
         ticket.done = True
         self._ack_lease(ticket)

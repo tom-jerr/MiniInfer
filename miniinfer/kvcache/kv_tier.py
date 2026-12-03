@@ -20,8 +20,7 @@ import os
 
 import torch
 
-from . import tier
-from . import packed_codec
+from . import packed_codec, tier
 from .tier_io import HostExtentArena, align_up
 
 
@@ -35,12 +34,12 @@ def _bandwidth_from_env(name: str, default_gbps: float) -> float:
 def kv_tier_available(enable_overlap: bool, *, transfers=None) -> tuple[bool, str]:
   """KV 页组层能不能安全开启，以及为什么。
 
-    **栅栏契约**：换出时先把页字节 D2H 拷出、再把这批页还给分配器。正确性依赖「拷贝与后续
-    对同一批页的写入在同一条 stream 上顺序执行」——同步执行路径下成立，所以不需要额外 event。
-    一旦开 overlap（下一个 batch 可能在别的 stream 上启动），"逻辑空闲 ≠ 设备完成" 这条不变量
-    就被破坏了，必须等事件栅栏接进来才能开：`MINIINFER_TIER_ASYNC=1` 的传输层提供两样东西
-    —— D2H 先等前向流栅栏（`TransferEngine.fence()`），且**页释放挂在 ticket 上**
-    （`KvRunTier.poll()` 落地后才还给分配器），所以这条禁令在异步路径下可以撤掉。
+  **栅栏契约**：换出时先把页字节 D2H 拷出、再把这批页还给分配器。正确性依赖「拷贝与后续
+  对同一批页的写入在同一条 stream 上顺序执行」——同步执行路径下成立，所以不需要额外 event。
+  一旦开 overlap（下一个 batch 可能在别的 stream 上启动），"逻辑空闲 ≠ 设备完成" 这条不变量
+  就被破坏了，必须等事件栅栏接进来才能开：`MINIINFER_TIER_ASYNC=1` 的传输层提供两样东西
+  —— D2H 先等前向流栅栏（`TransferEngine.fence()`），且**页释放挂在 ticket 上**
+  （`KvRunTier.poll()` 落地后才还给分配器），所以这条禁令在异步路径下可以撤掉。
   """
   if enable_overlap and not (transfers is not None and getattr(transfers, "enabled", False)):
     return False, (
@@ -77,14 +76,15 @@ class KvRunTier:
     if self.codec not in ("raw", "int8", "int4"):
       raise ValueError("cold KV codec must be raw, int8, or int4 (tier ABI has no INT2 id)")
     if self.codec != "raw" and not quality_permitted:
-      raise ValueError("lossy cold KV codec requires an explicit quality_permitted artifact decision")
+      raise ValueError(
+        "lossy cold KV codec requires an explicit quality_permitted artifact decision"
+      )
     self.bits = {"raw": 16, "int8": 8, "int4": 4}[self.codec]
     self.quant_group = int(quant_group)
     if self.quant_group <= 0:
       raise ValueError("quant_group must be positive")
     self._page_rows = (
-      self.storage.page_size * 2 * self.storage.num_layers
-      * self.storage.k_buffer[0].shape[1]
+      self.storage.page_size * 2 * self.storage.num_layers * self.storage.k_buffer[0].shape[1]
     )
     self._head_dim = int(self.storage.k_buffer[0].shape[2])
     self._padded_dim = self._head_dim + (-self._head_dim) % self.quant_group
@@ -99,11 +99,15 @@ class KvRunTier:
     # more logical pages in the same pinned allocation; stats expose both sizes.
     capacity = align_up(self.page_bytes * self.num_pages, 8)
     self._arena = arena if arena is not None else HostExtentArena(capacity, label="kv-l2")
-    self._dir = directory if directory is not None else tier.create(
-      capacity,
-      0,
-      host_bandwidth=host_bandwidth or _bandwidth_from_env("MINIINFER_HICACHE_BW_GBPS", 6.0),
-      flash_bandwidth=flash_bandwidth or _bandwidth_from_env("MINIINFER_TIER_FLASH_BW_GBPS", 1.8),
+    self._dir = (
+      directory
+      if directory is not None
+      else tier.create(
+        capacity,
+        0,
+        host_bandwidth=host_bandwidth or _bandwidth_from_env("MINIINFER_HICACHE_BW_GBPS", 6.0),
+        flash_bandwidth=flash_bandwidth or _bandwidth_from_env("MINIINFER_TIER_FLASH_BW_GBPS", 1.8),
+      )
     )
     self._runs: dict[int, dict] = {}
     self._next_handle = 1
@@ -122,7 +126,9 @@ class KvRunTier:
     self.deferred = 0
     self.commit_waits = 0
     if self.codec != "raw" and self.transfers_active():
-      raise ValueError("packed cold KV currently uses synchronous encode/decode; async needs a tracked codec event")
+      raise ValueError(
+        "packed cold KV currently uses synchronous encode/decode; async needs a tracked codec event"
+      )
 
   def transfers_active(self) -> bool:
     # Lease ownership is mandatory independently of async copy selection.
@@ -152,7 +158,8 @@ class KvRunTier:
     if not self._pending:
       return []
     landed = [
-      handle for handle, ticket in self._pending.items()
+      handle
+      for handle, ticket in self._pending.items()
       if ticket.done
       or (ticket.finish_event is not None and bool(ticket.finish_event.query()))
       or not self.transfers_active()
@@ -192,7 +199,11 @@ class KvRunTier:
     packed = source[:code_bytes].reshape(self._page_rows, per_row)
     scale = source[code_bytes:].view(torch.float16).reshape(self._page_rows, groups)
     rows = packed_codec.decode_rows(
-      packed, scale, self.bits, self._padded_dim, self._head_dim,
+      packed,
+      scale,
+      self.bits,
+      self._padded_dim,
+      self._head_dim,
       dtype=destination.dtype,
     )
     destination.copy_(rows.reshape_as(destination))
@@ -250,9 +261,7 @@ class KvRunTier:
       # D2H 先等前向流栅栏（这一页可能刚被 store_kv_cache 写过），页一直由调用方持有，
       # 直到 poll() 报落地 —— 这正是撤掉「overlap 下不许开 KV 层」那条禁令的前提。
       try:
-        ticket = self.transfers.submit_d2h(
-          copies, fence=self.transfers.fence(), tag="kv-offload"
-        )
+        ticket = self.transfers.submit_d2h(copies, fence=self.transfers.fence(), tag="kv-offload")
       except Exception:
         self._runs.pop(handle, None)
         self._arena.release(extent)
@@ -260,7 +269,7 @@ class KvRunTier:
           self._dir.abort(object_id, generation)
         raise
       if ticket.done:
-        self._dir.commit(object_id,generation)
+        self._dir.commit(object_id, generation)
       else:
         self._pending[handle] = ticket
         self.deferred += 1
@@ -320,15 +329,19 @@ class KvRunTier:
       flat = dst.detach().reshape(-1).view(torch.uint8)
       nbytes = flat.numel()
       if self.codec == "raw":
-        copies.append((src[offset : offset + nbytes],flat))
+        copies.append((src[offset : offset + nbytes], flat))
       else:
         self._decode_page(src[offset : offset + self.stored_page_bytes], dst)
       offset += self.stored_page_bytes
-    if self.codec == "raw" and self.transfers is not None and getattr(self.transfers,"lease_authority",None) is not None:
-      ticket = self.transfers.submit_h2d(copies,fence=self.transfers.fence(),tag="kv-restore")
+    if (
+      self.codec == "raw"
+      and self.transfers is not None
+      and getattr(self.transfers, "lease_authority", None) is not None
+    ):
+      ticket = self.transfers.submit_h2d(copies, fence=self.transfers.fence(), tag="kv-restore")
       self.transfers.wait(ticket)
     else:
-      for source,target in copies:
+      for source, target in copies:
         target.copy_(source)
     self.restores += 1
 
@@ -417,7 +430,7 @@ class KvRunTier:
       "capacity_pages": self._arena.capacity_bytes // self.stored_page_bytes,
       "arena_fragmentation": self._arena.fragmentation(),
       # 异步 D2H：在飞/已提交/命中等待（页由 manager 押着，落地才 free）
-      "async_transfer": bool(getattr(self.transfers,"enabled",False)),
+      "async_transfer": bool(getattr(self.transfers, "enabled", False)),
       "pending_runs": self.pending_runs(),
       "deferred": self.deferred,
       "commit_waits": self.commit_waits,

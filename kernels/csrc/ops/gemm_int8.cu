@@ -13,12 +13,12 @@
 // beyond ``kRows`` are covered by gridDim.y, so any M works with the same
 // instantiations.
 
-#include "../common.h"
-
-#include <cstdint>
 #include <cuda_fp16.h>
 
+#include <cstdint>
 #include <cutlass/bfloat16.h>
+
+#include "../common.h"
 
 namespace miniinfer::kernel {
 namespace {
@@ -29,9 +29,9 @@ constexpr int kMaxRows = 32;
 
 // y[m, c] = scales[c] * sum_k x[m, k] * w[c, k],  w in int8.
 template <class Element, int kRows, int kCols>
-__global__ __launch_bounds__(kHeadThreads) void GemvInt8Kernel(
-    const uint4* __restrict__ x, const int4* __restrict__ w, const Element* __restrict__ scales,
-    Element* __restrict__ y, int m, int n, int k) {
+__global__ __launch_bounds__(kHeadThreads) void GemvInt8Kernel(const uint4* __restrict__ x, const int4* __restrict__ w,
+                                                               const Element* __restrict__ scales,
+                                                               Element* __restrict__ y, int m, int n, int k) {
   __shared__ uint4 xs[kRows * kChunkVecs];
   const int lane = threadIdx.x;
   const int k_vecs8 = k / 8;    // uint4 (8 halves) per activation row
@@ -130,8 +130,7 @@ __global__ __launch_bounds__(kHeadThreads) void GemvInt8Kernel(
       for (int c = 0; c < kCols; ++c) {
         if (active && (full_cols || col0 + c < n)) {
           const float scale = static_cast<float>(scales[col0 + c]);
-          y[static_cast<int64_t>(row0 + r) * n + col0 + c] =
-              static_cast<Element>(acc[c][r] * scale);
+          y[static_cast<int64_t>(row0 + r) * n + col0 + c] = static_cast<Element>(acc[c][r] * scale);
         }
       }
     }
@@ -144,17 +143,17 @@ struct Int8Plan {
 };
 
 constexpr Int8Plan Int8GemvPlan(int64_t m) {
-  return m <= 1 ? Int8Plan{1, 4}
-       : m <= 2 ? Int8Plan{2, 4}
-       : m <= 4 ? Int8Plan{4, 4}
-       : m <= 8 ? Int8Plan{8, 2}
-       : m <= 16 ? Int8Plan{16, 2}
-       : Int8Plan{kMaxRows, 2};
+  return m <= 1    ? Int8Plan{1, 4}
+         : m <= 2  ? Int8Plan{2, 4}
+         : m <= 4  ? Int8Plan{4, 4}
+         : m <= 8  ? Int8Plan{8, 2}
+         : m <= 16 ? Int8Plan{16, 2}
+                   : Int8Plan{kMaxRows, 2};
 }
 
 template <class Element>
-void LaunchGemvInt8(const void* x, const void* w, const void* scales, void* y, int64_t m, int64_t n,
-                    int64_t k, cudaStream_t stream) {
+void LaunchGemvInt8(const void* x, const void* w, const void* scales, void* y, int64_t m, int64_t n, int64_t k,
+                    cudaStream_t stream) {
   const auto* x_vecs = static_cast<const uint4*>(x);
   const auto* w_vecs = static_cast<const int4*>(w);
   const auto* scale_ptr = static_cast<const Element*>(scales);
@@ -163,13 +162,10 @@ void LaunchGemvInt8(const void* x, const void* w, const void* scales, void* y, i
   const int ni = static_cast<int>(n);
   const int ki = static_cast<int>(k);
   const Int8Plan plan = Int8GemvPlan(m);
-  const dim3 grid(static_cast<unsigned>((n + kHeadThreads * plan.cols - 1) /
-                                        (kHeadThreads * plan.cols)),
+  const dim3 grid(static_cast<unsigned>((n + kHeadThreads * plan.cols - 1) / (kHeadThreads * plan.cols)),
                   static_cast<unsigned>((m + plan.rows - 1) / plan.rows));
-#define MINIINFER_INT8_LAUNCH(kRows, kCols)                                                     \
-  GemvInt8Kernel<Element, kRows, kCols><<<grid, kHeadThreads, 0, stream>>>(x_vecs, w_vecs,       \
-                                                                           scale_ptr, out, rows, \
-                                                                           ni, ki)
+#define MINIINFER_INT8_LAUNCH(kRows, kCols) \
+  GemvInt8Kernel<Element, kRows, kCols><<<grid, kHeadThreads, 0, stream>>>(x_vecs, w_vecs, scale_ptr, out, rows, ni, ki)
   switch (plan.rows) {
     case 1:
       MINIINFER_INT8_LAUNCH(1, 4);
@@ -194,25 +190,19 @@ void LaunchGemvInt8(const void* x, const void* w, const void* scales, void* y, i
 }
 
 void GemmInt8(ffi::TensorView x, ffi::TensorView w, ffi::TensorView scales, ffi::TensorView out) {
-  const std::pair<ffi::TensorView, const char*> tensors[] = {{x, "x"},
-                                                             {w, "w"},
-                                                             {scales, "scales"},
-                                                             {out, "out"}};
+  const std::pair<ffi::TensorView, const char*> tensors[] = {{x, "x"}, {w, "w"}, {scales, "scales"}, {out, "out"}};
   for (const auto& [tensor, name] : tensors) {
     CheckCuda(tensor, name);
     CheckContiguous(tensor, name);
   }
   CheckSameDevice(x, w, "x", "w");
   CheckSameDevice(x, out, "x", "out");
-  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError)
-      << "gemm_int8: x/w/out must be 2-D";
+  TVM_FFI_CHECK(x.ndim() == 2 && w.ndim() == 2 && out.ndim() == 2, ValueError) << "gemm_int8: x/w/out must be 2-D";
   TVM_FFI_CHECK(w.dtype().code == kDLInt && w.dtype().bits == 8 && w.dtype().lanes == 1, TypeError)
       << "gemm_int8: w must be int8";
-  TVM_FFI_CHECK(scales.ndim() == 1 && scales.size(0) == w.size(0) && SameDType(scales, out),
-                ValueError)
+  TVM_FFI_CHECK(scales.ndim() == 1 && scales.size(0) == w.size(0) && SameDType(scales, out), ValueError)
       << "gemm_int8: scales must be [N] and share the activation dtype";
-  TVM_FFI_CHECK(SameDType(x, out) && (x.dtype().bits == 16), TypeError)
-      << "gemm_int8: x/out must be fp16 or bf16";
+  TVM_FFI_CHECK(SameDType(x, out) && (x.dtype().bits == 16), TypeError) << "gemm_int8: x/out must be fp16 or bf16";
   const int64_t m = x.size(0);
   const int64_t k = x.size(1);
   const int64_t n = w.size(0);

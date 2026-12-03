@@ -21,6 +21,7 @@ MiniInfer 的「合并 state_dict」对外接口（dense 模型的 ``load_weight
 MoE 兼容：``_merge_state_dict`` 会跳过 ``.experts.`` 路径下的键，使
 per-expert 权重不参与 qkv/gate_up 合并，留给 MoE 模块自行堆叠。
 """
+
 from __future__ import annotations
 
 import concurrent.futures
@@ -35,10 +36,12 @@ import torch
 from huggingface_hub import snapshot_download
 from tqdm.asyncio import tqdm
 
+
 # 延迟取 logger，避免 loader（被 layers/models 早期导入）与 miniinfer.utils
 # 之间的加载顺序耦合。
 def _log():
   from miniinfer.utils import get_logger
+
   return get_logger("miniinfer")
 
 

@@ -1,6 +1,7 @@
 # Adapted from: https://github.com/GeeeekExplorer/nano-vllm/blob/main/bench.py
 
 import argparse
+import logging
 import os
 import time
 from pathlib import Path
@@ -9,10 +10,8 @@ from random import randint, seed
 import torch
 from torch.profiler import ProfilerActivity, profile
 
-from miniinfer.utils.sampling_params import SamplingParams
 from miniinfer.engine.llm_engine import LLMEngine
-
-import logging
+from miniinfer.utils.sampling_params import SamplingParams
 
 logging.basicConfig(
   level=logging.WARNING,

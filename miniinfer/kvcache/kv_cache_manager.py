@@ -1,21 +1,23 @@
 """KV Cache Manager - 由 Scheduler 持有"""
 
-import triton.language as tl
-import triton
 from typing import Optional, Tuple
+
 import torch
+import triton
+import triton.language as tl
+
+from miniinfer.scheduler.scheduler_batch import ForwardBatch, ForwardMode, Req, ScheduledBatch
 from miniinfer.utils import get_logger
 
 from .interface import (
   IKVCacheStorage,
-  ITokenAllocator,
-  IRequestPool,
   IPrefixCache,
+  IRequestPool,
+  ITokenAllocator,
 )
 from .memory_pool import MHAKVCacheStorage, PagedTokenAllocator, RequestPool, get_num_new_pages
 from .radix_cache import RadixCache
 from .state_pool import flash_tier_bandwidth, host_tier_bandwidth
-from miniinfer.scheduler.scheduler_batch import ScheduledBatch, Req, ForwardMode, ForwardBatch
 
 logger = get_logger(__name__)
 
@@ -147,14 +149,20 @@ class KVCacheManager:
     if self.kv_dtype != dtype:
       logger.info(
         "KV cache 量化存储: %s -> %s（scale=%.4g，容量字节按存储精度计）",
-        dtype, self.kv_dtype, self.kv_scale,
+        dtype,
+        self.kv_dtype,
+        self.kv_scale,
       )
 
     # 初始化 Token 分配器
-    self.token_allocator: ITokenAllocator = None if storage_only else PagedTokenAllocator(
-      size=size,
-      device=device,
-      page_size=page_size,
+    self.token_allocator: ITokenAllocator = (
+      None
+      if storage_only
+      else PagedTokenAllocator(
+        size=size,
+        device=device,
+        page_size=page_size,
+      )
     )
 
     # 初始化请求池
@@ -297,7 +305,9 @@ class KVCacheManager:
         state_len, snapshot_id, state_node = dev_len, dev_slot, dev_node
         logger.debug(
           "hybrid: 跳过 %s 层状态拉取（省 %d token 需 %.1f ms > 重算 %.1f ms）",
-          detail.get("tier", "?"), detail.get("saved_tokens", 0), detail.get("fetch_ms", 0.0),
+          detail.get("tier", "?"),
+          detail.get("saved_tokens", 0),
+          detail.get("fetch_ms", 0.0),
           detail.get("recompute_ms", 0.0),
         )
     else:
@@ -586,9 +596,7 @@ class KVCacheManager:
     # 占位符必须与真实切片**同设备**：混命中/未命中的批里，前者在 CUDA、后者若是 CPU
     # 占位符，torch.cat 会直接报 "Expected all tensors to be on the same device"。
     placeholder = torch.tensor([-1], dtype=torch.int64, device=self.device)
-    last_loc_cpu = [
-      (t[-1:] if len(t) > 0 else placeholder) for t in prefix_tensors
-    ]
+    last_loc_cpu = [(t[-1:] if len(t) > 0 else placeholder) for t in prefix_tensors]
     # torch.cat 需要 list/tuple，产生 shape (bs,)
     last_loc_concat = torch.cat(last_loc_cpu)
     # 如果 prefix_tensors 不在 GPU 上，异步传输
@@ -823,10 +831,7 @@ class KVCacheManager:
 
       # last_loc for extend alloc: 占位符与真实切片同设备（混命中批里否则 cat 会炸）
       extend_placeholder = torch.tensor([-1], dtype=torch.int64, device=self.device)
-      last_loc_cpu = [
-        (t[-1:] if len(t) > 0 else extend_placeholder)
-        for t in extend_prefix_tensors
-      ]
+      last_loc_cpu = [(t[-1:] if len(t) > 0 else extend_placeholder) for t in extend_prefix_tensors]
       last_loc_concat = torch.cat(last_loc_cpu)
       last_loc = last_loc_concat.to(self.device, non_blocking=True)
 
@@ -978,9 +983,7 @@ class KVCacheManager:
       torch.int32
     )
 
-  def _attach_pending_snapshot(
-    self, req: Req, token_ids: list[int], page_aligned_len: int
-  ) -> None:
+  def _attach_pending_snapshot(self, req: Req, token_ids: list[int], page_aligned_len: int) -> None:
     """把模型捕获的状态快照挂到 radix 节点上（可能有多个页边界）。
 
     只挂覆盖长度 ≤ 插入到 radix 的页对齐长度、且页面确实存在的那些；挂不上的槽位
@@ -1125,7 +1128,7 @@ class KVCacheManager:
     self.request_pool.write(
       req.req_pool_idx,
       slice(previous_protected, matched.size(0)),
-      matched[previous_protected :],
+      matched[previous_protected:],
     )
 
     self.prefix_cache.dec_lock_ref(previous_node)
