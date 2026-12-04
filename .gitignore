@@ -27,3 +27,4 @@ results
 benchmark/data
 .omp
 .venv
+docs/super*

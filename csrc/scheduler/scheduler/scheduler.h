@@ -452,10 +452,10 @@ class Scheduler {
           d.sparse_start_tok = hit_tokens - replay_len;
         }
       } else {
-        // kMambaState: sparse suffix from latest aligned checkpoint; completing chunk reserves 1
-        // growth block.
+        // kMambaState: sparse suffix keeping the latest aligned checkpoint at `hit_tokens`
+        // (slot `hit_tokens / bg - 1`); completing chunk reserves 1 growth block.
         if (is_first_chunk && hit_tokens > 0)
-          d.sparse_start_tok = hit_tokens;
+          d.sparse_start_tok = std::max(0, hit_tokens - grp.block_granularity);
         d.reserve_tokens = continuationReserveTokens(g, completes);
       }
       demands[g] = d;

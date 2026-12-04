@@ -29,6 +29,7 @@ PYBIND11_MODULE(miniinfer_server, m) {
       .def("stop", &HttpServer::stop, py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("port", &HttpServer::port)
       .def_property_readonly("is_running", &HttpServer::is_running)
+      .def("set_index_html", &HttpServer::set_index_html, py::arg("html"))
       .def("poll_requests", &HttpServer::poll_requests, py::call_guard<py::gil_scoped_release>())
       .def("wait_requests", &HttpServer::wait_requests, py::arg("timeout_ms") = 50,
            py::call_guard<py::gil_scoped_release>())

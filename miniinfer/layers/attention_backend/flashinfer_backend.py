@@ -11,7 +11,7 @@ try:
 except ImportError:
   flashinfer = None
 
-from miniinfer.kvcache.kv_cache_manager import KVCacheManager
+from miniinfer.kvcache.cache_arena import CacheArena as KVCacheManager
 from miniinfer.layers.attention import AttentionImpl
 from miniinfer.scheduler.scheduler_batch import ForwardBatch
 
@@ -399,8 +399,9 @@ class FlashInferBackend(AttentionBackend):
     # MiniInfer KV buffer 是 [capacity, num_heads, head_dim]，view 成
     # [num_pages, page_size, num_heads, head_dim] 即 NHD，**不要** permute 成 HND
     # （否则与声明的 NHD 不符，kernel 读到错位数据 → segfault / "group_size: 0"）。
-    key_cache = key_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
-    value_cache = value_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+    if key_cache.dim() == 3:
+      key_cache = key_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
+      value_cache = value_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
 
     output = wrapper.forward(
       q.view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -457,8 +458,9 @@ class FlashInferBackend(AttentionBackend):
 
     key_cache, value_cache = self.kv_cache_mgr.get_kv_buffer(layer.layer_id)
     # NHD layout: [num_pages, page_size, num_heads, head_dim]（与 decode 一致，不 permute）。
-    key_cache = key_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
-    value_cache = value_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+    if key_cache.dim() == 3:
+      key_cache = key_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.head_dim)
+      value_cache = value_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
 
     output = wrapper.forward(
       q.view(-1, layer.tp_q_head_num, layer.head_dim),

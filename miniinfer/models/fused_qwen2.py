@@ -11,8 +11,6 @@ from miniinfer.layers import (
   RMSNorm,
   RotaryEmbedding,
   VocabEmbedding,
-  get_activation,
-  get_attention,
 )
 from miniinfer.layers.attention import AttentionImpl
 from miniinfer.layers.linear import linear

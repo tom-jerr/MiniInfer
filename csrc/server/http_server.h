@@ -278,6 +278,7 @@ class HttpServer {
 
   uint16_t port() const { return bound_port_; }
   bool is_running() const { return running_.load(); }
+  void set_index_html(std::string html) { index_html_ = std::move(html); }
 
   // Non-blocking drain of pending inference requests.
   std::vector<IncomingRequest> poll_requests() {
@@ -676,7 +677,7 @@ class HttpServer {
     resp.append(std::to_string(status));
     resp.push_back(' ');
     resp.append(reason);
-    resp.append("\r\nContent-Type: application/json\r\nContent-Length: ");
+    resp.append("\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ");
     resp.append(std::to_string(body.size()));
     resp.append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
     resp.append(body);
@@ -841,6 +842,48 @@ class HttpServer {
     conn.keep_alive = keep_alive;
 
     // Fast-path endpoints handled directly inside the epoll worker.
+    if (method == "OPTIONS") {
+      std::string resp =
+          "HTTP/1.1 204 No Content\r\n"
+          "Access-Control-Allow-Origin: *\r\n"
+          "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+          "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+          "Content-Length: 0\r\n";
+      resp.append(keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+      auto it_c = w.conns.find(fd);
+      if (it_c == w.conns.end())
+        return false;
+      it_c->second.keep_alive = keep_alive;
+      it_c->second.state = ConnState::kDrainingWrite;
+      bool alive = append_and_flush_(w, fd, resp);
+      return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
+    }
+    if (method == "GET" && path == "/favicon.ico") {
+      std::string resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n";
+      resp.append(keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+      auto it_c = w.conns.find(fd);
+      if (it_c == w.conns.end())
+        return false;
+      it_c->second.keep_alive = keep_alive;
+      it_c->second.state = ConnState::kDrainingWrite;
+      bool alive = append_and_flush_(w, fd, resp);
+      return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
+    }
+    if (method == "GET" && (path == "/" || path == "/index.html") && !index_html_.empty()) {
+      auto it_c = w.conns.find(fd);
+      if (it_c == w.conns.end())
+        return false;
+      it_c->second.keep_alive = keep_alive;
+      it_c->second.state = ConnState::kDrainingWrite;
+      std::string resp;
+      resp.reserve(160 + index_html_.size());
+      resp.append("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ");
+      resp.append(std::to_string(index_html_.size()));
+      resp.append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
+      resp.append(index_html_);
+      bool alive = append_and_flush_(w, fd, resp);
+      return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
+    }
     if (method == "GET" && path == "/health") {
       bool alive = queue_json_response_(w, fd, 200, "OK", "{\"status\":\"ok\"}", keep_alive);
       return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
@@ -872,6 +915,7 @@ class HttpServer {
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: text/event-stream\r\n"
           "Cache-Control: no-cache\r\n"
+          "Access-Control-Allow-Origin: *\r\n"
           "Transfer-Encoding: chunked\r\n";
       hdr.append(keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
       if (!append_and_flush_(w, fd, hdr)) {
@@ -1101,6 +1145,7 @@ class HttpServer {
   }
 
   std::string model_name_;
+  std::string index_html_;
   uint16_t bound_port_ = 0;
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> next_req_id_{1};

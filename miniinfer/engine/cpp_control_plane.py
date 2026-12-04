@@ -175,6 +175,7 @@ class CppControlPlane:
     pd_pacing_min_decodes: int = 0,
     pd_pacing_chunk_cap: int = 256,
     vocab_mask_fn: Callable[[ForwardBatch], torch.Tensor | None] | None = None,
+    cache_arena: Any = None,
   ):
     self.native = load_native()
     self.model_runner = model_runner
@@ -201,11 +202,23 @@ class CppControlPlane:
     # Current FlashInfer/ModelRunner forward handles homogeneous EXTEND or DECODE batches.
     cfg.enable_mixed_prefill_decode = bool(enable_mixed)
 
-    g_full = self.native.CacheGroupConfig()
-    g_full.kind = self.native.AttnKind.Full
-    g_full.block_granularity = self.page_size
-    g_full.slots_per_parent = 1
-    cfg.cache_groups = [g_full]
+    self.cache_arena = cache_arena
+    self._state_group_idx: int | None = None
+    self._state_granularity: int = self.page_size
+    if cache_arena is not None:
+      cfg.num_lcm_blocks = int(cache_arena.plan.num_lcm_blocks)
+      cfg.cache_groups = cache_arena.plan.to_scheduler_group_configs(self.native)
+      for g in cache_arena.plan.groups:
+        if g.spec.family == "state":
+          self._state_group_idx = g.group_index
+          self._state_granularity = g.spec.block_granularity
+          break
+    else:
+      g_full = self.native.CacheGroupConfig()
+      g_full.kind = self.native.AttnKind.Full
+      g_full.block_granularity = self.page_size
+      g_full.slots_per_parent = 1
+      cfg.cache_groups = [g_full]
 
     self.scheduler = self.native.Scheduler(cfg)
     self._reqs: dict[str, Req] = {}
@@ -290,6 +303,18 @@ class CppControlPlane:
 
   def telemetry(self):
     return self.scheduler.telemetry()
+
+  def _zero_fresh_blocks(self, plan: Any) -> None:
+    """Zeroes freshly bound slots in a multi-group CacheArena before cross-group reuse."""
+    arena = self.cache_arena
+    if arena is None or len(arena.plan.groups) <= 1:
+      return
+    fresh_by_group = getattr(plan, "fresh_blocks_to_zero", None)
+    if not fresh_by_group:
+      return
+    for g_idx, ids in enumerate(fresh_by_group):
+      if ids:
+        arena.zero_blocks(g_idx, ids)
 
   def _run_prefills(self, prefills, result: StepResult) -> list:
     ps = self.page_size
@@ -395,6 +420,93 @@ class CppControlPlane:
     fb.native_kv_indices = t_kv_indices
     fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
     fb.native_qo_indptr_cpu = torch.tensor(qo_indptr, dtype=torch.int32)
+
+    if self._state_group_idx is not None:
+      g_idx = self._state_group_idx
+      bg = self._state_granularity
+      state_plans = []
+      conv_src_slots: list[int] = []
+      conv_tok_in_req: list[int] = []
+      conv_ckpt_dst: list[int] = []
+      init_src_slots: list[int] = []
+      req_offsets: list[int] = []
+      tok_offset = 0
+      max_waves = 0
+      for pf in prefills:
+        sbt = pf.block_tables[g_idx]
+        prefix_len = int(pf.already_scheduled_len)
+        extend_len = int(pf.extend_len)
+        end_len = prefix_len + extend_len
+        src_slot = int(sbt[(prefix_len - 1) // bg]) if prefix_len > 0 else 0
+        checkpoints: list[tuple[int, int]] = []
+        if self.enable_prefix_cache:
+          next_boundary = ((prefix_len // bg) + 1) * bg
+          while next_boundary < end_len:
+            slot_idx = (next_boundary - 1) // bg
+            checkpoints.append((next_boundary - prefix_len, int(sbt[slot_idx])))
+            next_boundary += bg
+        final_slot_idx = (end_len - 1) // bg
+        checkpoints.append((extend_len, int(sbt[final_slot_idx])))
+        state_plans.append((src_slot, checkpoints, extend_len))
+
+        init_src_slots.append(src_slot)
+        req_offsets.append(tok_offset)
+        conv_src_slots.extend([src_slot] * extend_len)
+        conv_tok_in_req.extend(range(extend_len))
+        req_ckpt = [0] * extend_len
+        for seg_end, dst_slot in checkpoints:
+          if dst_slot > 0 and seg_end > 0:
+            req_ckpt[seg_end - 1] = dst_slot
+        conv_ckpt_dst.extend(req_ckpt)
+        tok_offset += extend_len
+        if len(checkpoints) > max_waves:
+          max_waves = len(checkpoints)
+
+      fb.state_prefill_plans = state_plans
+      num_reqs = len(state_plans)
+      waves = []
+      for k in range(max_waves):
+        active_reqs: list[int] = []
+        gather_idx: list[int] = []
+        cu_list = [0]
+        valid_pos: list[int] = []
+        valid_dst: list[int] = []
+        for r_idx, (_, ckpts, _) in enumerate(state_plans):
+          if k >= len(ckpts):
+            continue
+          seg_start = ckpts[k - 1][0] if k > 0 else 0
+          seg_end, dst_slot = ckpts[k]
+          base = req_offsets[r_idx]
+          if max_waves > 1:
+            gather_idx.extend(range(base + seg_start, base + seg_end))
+          cu_list.append(cu_list[-1] + (seg_end - seg_start))
+          if dst_slot > 0:
+            valid_pos.append(len(active_reqs))
+            valid_dst.append(dst_slot)
+          active_reqs.append(r_idx)
+        cu_cpu = torch.tensor(cu_list, dtype=torch.int64)
+        all_active = len(active_reqs) == num_reqs
+        waves.append(
+          {
+            "active_idx": None
+            if all_active
+            else torch.tensor(active_reqs, dtype=torch.int64, device=self.device),
+            "gather_idx": None
+            if max_waves == 1
+            else torch.tensor(gather_idx, dtype=torch.int64, device=self.device),
+            "cu_seqlens_cpu": cu_cpu,
+            "cu_seqlens_gpu": cu_cpu.to(device=self.device, non_blocking=True),
+            "valid_dst_pos": torch.tensor(valid_pos, dtype=torch.int64, device=self.device),
+            "valid_dst_slots": torch.tensor(valid_dst, dtype=torch.int64, device=self.device),
+          }
+        )
+      fb.state_prefill_varlen = {
+        "conv_src_slots": torch.tensor(conv_src_slots, dtype=torch.int64, device=self.device),
+        "conv_tok_in_req": torch.tensor(conv_tok_in_req, dtype=torch.int32, device=self.device),
+        "conv_ckpt_dst": torch.tensor(conv_ckpt_dst, dtype=torch.int64, device=self.device),
+        "init_src_slots": torch.tensor(init_src_slots, dtype=torch.int64, device=self.device),
+        "waves": waves,
+      }
 
     with _data_plane_sync_guard():
       out = self.model_runner.forward(fb)
@@ -517,6 +629,22 @@ class CppControlPlane:
       fb.native_kv_indices = t_kv_indices
       fb.native_kv_last_page_len_cpu = torch.tensor(kv_last_page, dtype=torch.int32)
 
+      if self._state_group_idx is not None:
+        g_idx = self._state_group_idx
+        bg = self._state_granularity
+        bs = len(decodes)
+        src_arr = np.empty(bs, dtype=np.int64)
+        dst_arr = np.empty(bs, dtype=np.int64)
+        for i, dc in enumerate(decodes):
+          sbt = dc.block_tables[g_idx]
+          new_len = int(dc.seq_len)
+          prev_len = new_len - 1
+          src_arr[i] = int(sbt[(prev_len - 1) // bg]) if prev_len > 0 else 0
+          dst_arr[i] = int(sbt[(new_len - 1) // bg])
+        t_src, t_dst = upload_packed([src_arr, dst_arr], self.device)
+        fb.state_src_slots = t_src
+        fb.state_dst_slots = t_dst
+
       out = self.model_runner.forward(fb)
       mask = self.vocab_mask_fn(fb) if self.vocab_mask_fn is not None else None
       sampled = self.model_runner.sample(out.logits, fb, vocab_mask=mask)
@@ -619,6 +747,7 @@ class CppControlPlane:
       )
       for rid in plan.retracted_ids:
         self._admitted.discard(rid)
+      self._zero_fresh_blocks(plan)
       events = []
       if plan.prefills:
         with _nvtx_range(self._nvtx, "sync::prefill"):
@@ -643,6 +772,7 @@ class CppControlPlane:
     )
     for rid in plan.retracted_ids:
       self._admitted.discard(rid)
+    self._zero_fresh_blocks(plan)
 
     if plan.prefills:
       # Drain any pending decode cleanly before synchronous prefill batch.

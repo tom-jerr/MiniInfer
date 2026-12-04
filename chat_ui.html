@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MiniInfer Chat</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a22;
+    --border: #262b38;
+    --text: #e6e9f2;
+    --muted: #8b94a8;
+    --accent: #4f8cff;
+    --accent-hover: #3b78f0;
+    --danger: #e05263;
+    --user-bg: #1e2a42;
+    --bot-bg: #1a1e29;
+    --badge-bg: #222736;
+    --green: #3ddc97;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    background: var(--bg); color: var(--text);
+    height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .model-tag { font-size: 12px; color: var(--muted); background: var(--badge-bg); padding: 3px 8px; border-radius: 6px; }
+  .controls { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
+  .controls label { display: flex; align-items: center; gap: 5px; }
+  .controls input {
+    width: 68px; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 6px; font-size: 12px;
+  }
+  button {
+    border: none; border-radius: 7px; padding: 6px 12px; font-size: 13px; font-weight: 500;
+    cursor: pointer; background: var(--badge-bg); color: var(--text); transition: background .15s;
+  }
+  button:hover { background: #2d3345; }
+  button.primary { background: var(--accent); color: #fff; }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { background: var(--danger); color: #fff; }
+  .live-bar {
+    display: flex; gap: 16px; padding: 8px 20px; font-size: 12px; color: var(--muted);
+    background: #13161e; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .live-bar strong { color: var(--green); font-variant-numeric: tabular-nums; }
+  main {
+    flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px;
+    max-width: 920px; width: 100%; margin: 0 auto;
+  }
+  .msg {
+    max-width: 85%; padding: 12px 15px; border-radius: 12px; line-height: 1.6;
+    white-space: pre-wrap; word-break: break-word; font-size: 14px;
+  }
+  .msg.user { align-self: flex-end; background: var(--user-bg); border: 1px solid #2b3c5e; }
+  .msg.assistant { align-self: flex-start; background: var(--bot-bg); border: 1px solid var(--border); width: 100%; max-width: 100%; }
+  .metrics {
+    margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
+    display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .metrics span { background: var(--badge-bg); padding: 2px 8px; border-radius: 5px; }
+  .metrics b { color: var(--text); }
+  .empty { text-align: center; color: var(--muted); margin-top: 18vh; font-size: 14px; }
+  footer {
+    padding: 12px 20px; background: var(--panel); border-top: 1px solid var(--border);
+  }
+  .input-wrap {
+    max-width: 920px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end;
+  }
+  textarea {
+    flex: 1; resize: none; min-height: 44px; max-height: 160px; padding: 10px 12px;
+    border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-family: inherit; font-size: 14px; line-height: 1.4; outline: none;
+  }
+  textarea:focus { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <span>MiniInfer Chat</span>
+    <span class="model-tag" id="modelTag">loading...</span>
+  </div>
+  <div class="controls">
+    <label>API <input id="apiBase" type="text" style="width:165px" placeholder="同源或 http://127.0.0.1:8000" /></label>
+    <label>max_tokens <input id="maxTokens" type="number" value="256" min="1" max="4096" /></label>
+    <label>temp <input id="temp" type="number" value="0.0" step="0.1" min="0" max="2" /></label>
+    <button id="clearBtn">清空对话</button>
+  </div>
+</header>
+<div class="live-bar">
+  <div>TTFT: <strong id="liveTtft">-</strong></div>
+  <div>ITL: <strong id="liveItl">-</strong></div>
+  <div>吞吐: <strong id="liveTps">-</strong></div>
+  <div>总耗时: <strong id="liveTotal">-</strong></div>
+  <div>Tokens: <strong id="liveToks">0</strong></div>
+</div>
+<main id="chat">
+  <div class="empty" id="emptyHint">发送消息开始流式推理（Enter 发送，Shift+Enter 换行）</div>
+</main>
+<footer>
+  <div class="input-wrap">
+    <textarea id="input" rows="1" placeholder="输入你的问题..."></textarea>
+    <button class="primary" id="sendBtn">发送</button>
+    <button class="danger" id="stopBtn" style="display:none">停止</button>
+  </div>
+</footer>
+<script>
+const chatEl = document.getElementById('chat');
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+const stopBtn = document.getElementById('stopBtn');
+const clearBtn = document.getElementById('clearBtn');
+const modelTag = document.getElementById('modelTag');
+const liveTtft = document.getElementById('liveTtft');
+const liveItl = document.getElementById('liveItl');
+const liveTps = document.getElementById('liveTps');
+const liveTotal = document.getElementById('liveTotal');
+const liveToks = document.getElementById('liveToks');
+const apiBaseEl = document.getElementById('apiBase');
+
+let modelName = 'miniinfer';
+let history = [];
+let abortCtrl = null;
+
+apiBaseEl.value = location.protocol === 'file:' ? 'http://127.0.0.1:8000' : '';
+function apiUrl(path) {
+  const base = apiBaseEl.value.trim().replace(/\/+$/, '');
+  return base ? base + path : path;
+}
+
+function loadModels() {
+  fetch(apiUrl('/v1/models')).then(r => r.json()).then(d => {
+    if (d.data && d.data.length > 0) modelName = d.data[0].id;
+    modelTag.textContent = modelName;
+  }).catch(() => { modelTag.textContent = 'offline'; });
+}
+loadModels();
+apiBaseEl.addEventListener('change', loadModels);
+
+function appendMsg(role, text) {
+  const hint = document.getElementById('emptyHint');
+  if (hint) hint.remove();
+  const el = document.createElement('div');
+  el.className = 'msg ' + role;
+  const content = document.createElement('div');
+  content.className = 'content';
+  content.textContent = text;
+  el.appendChild(content);
+  chatEl.appendChild(el);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return { el, content };
+}
+
+function updateLive(ttftMs, itlMs, tps, totalS, toks) {
+  liveTtft.textContent = ttftMs != null ? ttftMs.toFixed(1) + ' ms' : '-';
+  liveItl.textContent = itlMs != null ? itlMs.toFixed(2) + ' ms/tok' : '-';
+  liveTps.textContent = tps != null ? tps.toFixed(1) + ' tok/s' : '-';
+  liveTotal.textContent = totalS != null ? totalS.toFixed(2) + ' s' : '-';
+  liveToks.textContent = String(toks);
+}
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text || abortCtrl) return;
+  inputEl.value = '';
+  history.push({ role: 'user', content: text });
+  appendMsg('user', text);
+
+  const bot = appendMsg('assistant', '');
+  const metricsEl = document.createElement('div');
+  metricsEl.className = 'metrics';
+  metricsEl.textContent = '等待首字 (Prefill)...';
+  bot.el.appendChild(metricsEl);
+
+  abortCtrl = new AbortController();
+  sendBtn.style.display = 'none';
+  stopBtn.style.display = 'inline-block';
+
+  const maxTokens = parseInt(document.getElementById('maxTokens').value, 10) || 256;
+  const temperature = parseFloat(document.getElementById('temp').value) || 0.0;
+  const t0 = performance.now();
+  let tFirst = null;
+  let chunks = 0;
+  let acc = '';
+  let aborted = false;
+
+  try {
+    const resp = await fetch(apiUrl('/v1/chat/completions'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: modelName,
+        messages: history,
+        max_tokens: maxTokens,
+        temperature,
+        stream: true
+      }),
+      signal: abortCtrl.signal
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          const payload = line.slice(6).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const obj = JSON.parse(payload);
+            const delta = obj.choices?.[0]?.delta?.content || '';
+            if (delta) {
+              const now = performance.now();
+              if (tFirst === null) tFirst = now;
+              chunks += 1;
+              acc += delta;
+              bot.content.textContent = acc;
+              chatEl.scrollTop = chatEl.scrollHeight;
+
+              const ttftMs = tFirst - t0;
+              const totalS = (now - t0) / 1000;
+              const decodeMs = now - tFirst;
+              const itlMs = chunks > 1 ? decodeMs / (chunks - 1) : null;
+              const tps = chunks > 1 && decodeMs > 0 ? ((chunks - 1) * 1000) / decodeMs : chunks / Math.max(totalS, 1e-3);
+              updateLive(ttftMs, itlMs, tps, totalS, chunks);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      aborted = true;
+    } else {
+      bot.content.textContent += '\n[Error: ' + err.message + ']';
+    }
+  } finally {
+    const tEnd = performance.now();
+    const totalS = (tEnd - t0) / 1000;
+    const ttftMs = tFirst !== null ? tFirst - t0 : null;
+    const decodeMs = tFirst !== null ? tEnd - tFirst : 0;
+    const itlMs = chunks > 1 ? decodeMs / (chunks - 1) : null;
+    const decodeTps = chunks > 1 && decodeMs > 0 ? ((chunks - 1) * 1000) / decodeMs : 0;
+    const e2eTps = totalS > 0 ? chunks / totalS : 0;
+
+    updateLive(ttftMs, itlMs, decodeTps || e2eTps, totalS, chunks);
+    metricsEl.innerHTML =
+      `<span>TTFT <b>${ttftMs !== null ? ttftMs.toFixed(1) + ' ms' : '-'}</b></span>` +
+      `<span>ITL <b>${itlMs !== null ? itlMs.toFixed(2) + ' ms/tok' : '-'}</b></span>` +
+      `<span>Decode <b>${decodeTps.toFixed(1)} tok/s</b></span>` +
+      `<span>E2E <b>${e2eTps.toFixed(1)} tok/s</b></span>` +
+      `<span>耗时 <b>${totalS.toFixed(2)} s</b></span>` +
+      `<span>Tokens <b>${chunks}</b>${aborted ? ' (已中断)' : ''}</span>`;
+
+    if (acc) history.push({ role: 'assistant', content: acc });
+    abortCtrl = null;
+    sendBtn.style.display = 'inline-block';
+    stopBtn.style.display = 'none';
+    inputEl.focus();
+  }
+}
+
+sendBtn.onclick = send;
+stopBtn.onclick = () => { if (abortCtrl) abortCtrl.abort(); };
+clearBtn.onclick = () => {
+  if (abortCtrl) abortCtrl.abort();
+  history = [];
+  chatEl.innerHTML = '<div class="empty" id="emptyHint">发送消息开始流式推理（Enter 发送，Shift+Enter 换行）</div>';
+  updateLive(null, null, null, null, 0);
+};
+inputEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""MiniInfer package entrypoint with eager subpackage imports."""
+"""MiniInfer package entrypoint (C++20 scheduler + TokenSpeed-style CacheArena)."""
 
 from __future__ import annotations
 
@@ -20,16 +20,10 @@ from .engine import (
   StepOutput,
 )
 from .kvcache import (
-  IKVCacheStorage,
-  IPrefixCache,
-  IRequestPool,
-  ITokenAllocator,
-  KVCacheManager,
-  MHAKVCacheStorage,
-  PagedTokenAllocator,
-  RadixCache,
-  RequestPool,
-  TokenAllocator,
+  CacheArena,
+  CacheGroupSpec,
+  CacheMemoryPlan,
+  bind_cache_groups,
 )
 from .layers import (
   AttentionBackend,
@@ -59,6 +53,7 @@ from .models import (
   Qwen3MLP,
   Qwen3Model,
   Qwen3TransformerBlock,
+  Qwen35ForCausalLM,
 )
 from .scheduler import (
   BatchResult,
@@ -94,7 +89,6 @@ _EAGER_IMPORT_PACKAGES = (
 
 
 def eager_import_packages(packages: Iterable[str] = _EAGER_IMPORT_PACKAGES) -> None:
-  """Import package entrypoints eagerly to front-load module initialization."""
   for package in packages:
     importlib.import_module(f"{__name__}.{package}")
 
@@ -109,6 +103,9 @@ __all__ = [
   "BaseModelOutput",
   "BatchResult",
   "BatchType",
+  "CacheArena",
+  "CacheGroupSpec",
+  "CacheMemoryPlan",
   "CapturedGraph",
   "ChatTemplateHandler",
   "ChunkedReq",
@@ -118,18 +115,11 @@ __all__ = [
   "EngineConfig",
   "ForwardBatch",
   "ForwardMode",
-  "IKVCacheStorage",
-  "IPrefixCache",
-  "IRequestPool",
-  "ITokenAllocator",
   "IncrementalBatchTokenizer",
   "IncrementalDecoder",
-  "KVCacheManager",
   "LLMEngine",
   "LMHead",
-  "MHAKVCacheStorage",
   "ModelRunner",
-  "PagedTokenAllocator",
   "PretrainedConfig",
   "Qwen2Attention",
   "Qwen2Config",
@@ -143,20 +133,19 @@ __all__ = [
   "Qwen3MLP",
   "Qwen3Model",
   "Qwen3TransformerBlock",
+  "Qwen35ForCausalLM",
   "RMSNorm",
-  "RadixCache",
   "Req",
   "RequestOutput",
-  "RequestPool",
   "RotaryEmbedding",
   "Sampler",
   "SamplingParams",
   "ScheduledBatch",
   "StepOutput",
-  "TokenAllocator",
   "VocabEmbedding",
   "WeightLoaderMixin",
   "apply_activation",
+  "bind_cache_groups",
   "calc_max_total_tokens",
   "causal_mask",
   "clamp_position",

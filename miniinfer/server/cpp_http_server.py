@@ -64,8 +64,11 @@ class OpenAIServer:
     self._active: dict[int, tuple[int, bool, bool, list[str]]] = {}
     self._http_to_engine: dict[int, int] = {}
 
-  def start(self, host: str = "127.0.0.1", port: int = 8000) -> int:
-    return int(self.server.start(host, int(port)))
+  def set_index_html(self, html: str) -> None:
+    self.server.set_index_html(html)
+
+  def start(self, host: str = "127.0.0.1", port: int = 8000, num_workers: int = 4) -> int:
+    return int(self.server.start(host, int(port), int(num_workers)))
 
   def stop(self) -> None:
     self.server.stop()
@@ -81,7 +84,18 @@ class OpenAIServer:
       is_chat = r.path == "/v1/chat/completions"
       if is_chat:
         messages = payload.get("messages", [])
-        prompt = "\n".join(str(m.get("content", "")) for m in messages)
+        tok = getattr(self.engine, "tokenizer", None)
+        if (
+          tok is not None
+          and hasattr(tok, "apply_chat_template")
+          and getattr(tok, "chat_template", None)
+        ):
+          try:
+            prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+          except Exception:  # noqa: BLE001
+            prompt = "\n".join(str(m.get("content", "")) for m in messages)
+        else:
+          prompt = "\n".join(str(m.get("content", "")) for m in messages)
       else:
         prompt = str(payload.get("prompt", ""))
 

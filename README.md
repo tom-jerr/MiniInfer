@@ -2,159 +2,108 @@
 
 <div align="center">
 
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://isocpp.org/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6+-red.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**一个从零开始构建的轻量级高性能 LLM 推理引擎**
+**轻量级高性能 LLM 推理引擎：Pytorch 执行 + C++ 调度网络推理引擎**
 
 </div>
 
 ---
 
-## 项目简介
+## 核心特性
 
-MiniInfer 是一个学习性质的大语言模型推理引擎，默认由 Rust 调度、PyTorch 执行模型，包含 Paged KV Cache、Continuous Batching、Decode CUDA Graph、Overlap Scheduling、FlashInfer attention 和 Qwen3-MoE 支持。目标是在保持代码可读性的前提下，用实测验证推理优化。
+- **C++ 零依赖控制面（`csrc/scheduler`）**：FSM 请求生命周期、多组缓存协调（`kFull` / `kSlidingWindow` / `kMambaState`）、LCM 父块 `BlockPool`、前缀缓存与命名空间隔离、COW 零拷贝 `block_tables`。
+- **`CacheArena`（`miniinfer/kvcache/cache_arena.py`）**：按所有缓存组单块字节数的最小公倍数（LCM）在 GPU 上**一次性分配单块连续 `uint8` 缓冲**，Full KV / SWA KV / GDN 递归状态全为 strided 零拷贝视图，跨组容量自由浮动、零搬迁，`zero_blocks` 按 `fresh_blocks_to_zero` 精准清零。
+- **单线程 ZOS Overlap（`overlap_depth=1`）+ 双级 CUDA Graph**：
+  - Decode 走整模型 `CudaGraphRunner`（1 次 graph launch 跑完所有层）+ GPU 驻留 `_future_token_buf` + 双槽 pinned D2H ring（零隐式 CUDA 同步）；
+  - Prefill / Chunked Prefill / Mixed 走 SGLang 风格 **Breakable (Piecewise) CUDA Graph**（在动态 FlashInfer Attention 处断图，其余算子全部进图）。
+- **零三方依赖 C++20 HTTP/1.1 + SSE 服务（`csrc/server`）**：`epoll + SO_REUSEPORT + eventfd` + 16 KB 用户态写缓冲合包，支持 HTTP/1.1 Keep-Alive、Chunked SSE、`EPOLLRDHUP` 即时中断取消，并内置单文件离线 **Chat Web UI**（实时展示 TTFT / ITL / 吞吐 / 耗时）。
 
-## 当前生产入口（2026-10-19）
+---
 
-`LLMEngine` 默认且仅使用 Rust 调度、KV 页账本和 prefix index；Python 负责模型、CUDA 存储、streams/events 与采样。
+## 性能对比：MiniInfer vs vLLM 0.31.0
 
-- **当前生产架构图与 depth-1 执行时序图**（源码口径，Mermaid）见[迁移与性能验收](docs/Rust默认生产路径_迁移与性能验收.md)开头；设备缓存搬页的可选独立 maintenance stream 与物理 lease 见[第二阶段报告](docs/独立维护流_物理Lease与性能验收.md)。
-- **下一步 Host L2 与 hybrid 联合缓存的设计**（提案、未实现、本轮不含 runtime 变更）见[下一阶段设计](docs/Rust_KV_offload与hybrid_cache_下一阶段设计.md)。
-
-**硕士论文方向的实现与实验材料（2026-10-19）**：方案与进展见
-[实施方案](docs/面向多轮智能体的混合大模型前缀状态_硕士论文实施方案.md)；C1 的独立量化沙箱
-（预注册 `PREREGISTRATION.md`、结题 `REPORT.md`、码流/实验代码、综述与逐篇笔记）在 `experiments/quantization/`；
-C2（质量/不确定性约束的完整前缀恢复或重算）与 C3（联合外置系统）的实现、证据和剩余门见
-[C2 联合决策](docs/C2_重要性与量化_丢弃_外置联合决策计划.md) 与
-[C3 结果](docs/C3_系统实现与有效性验证_实施结果.md)；三项贡献的门禁结论、停止规则和复现命令见
-[阶段验收与复现清单](docs/硕士论文_最终验收与复现清单_2026-10-19.md)。当前 experimental hybrid host 路径可在一个
-pinned arena 中联合保存并恢复 KV 页与 checkpoint；state 支持 raw、packed4/6 和 artifact-bound
-mixed46，严格测试会先删除 device KV，再要求两类 H2D 和恢复计数非零。C2 提供 off/shadow/enforce；
-修复后 20 组 mixed46 ABBA 全部 token 一致；两项中位数区间通过 3% 门，但预定均值区间均未通过。flash（L3）保持拒绝。
-- 先构建扩展：
-
-```bash
-cargo build --release --features python --manifest-path miniinfer-engine/Cargo.toml
-```
-
-旧 Python 控制面（`LLMEngine`/`Scheduler`/`PrefillAdder`/`OverlapExecutor`/`FutureMap`/crash logger）整体冻结为
-`docs/reference/python_*.py` 的逐行注释快照，只由 `benchmark/python_reference.py` 校验 SHA256 后重建，用于差分对照；
-生产包不再包含 Python 控制面。当前支持 dense / hybrid 的设备层 prefix cache、逐步/流式 API、同步与 depth-1 overlap、
-decode CUDA graph；chunked prefill 已接入 Rust 增量预算与页分配，中间 chunk 不采样，hybrid 混合包按 decode/prefill
-两个 wave 执行，`max_tokens=0` 可预热缓存。**ZMQ 多进程、`use_multiprocess`、Python 调度器与旧 piecewise prefill
-graph 已删除**：相关参数不再存在（传入未知参数直接 `TypeError`）。host KV/checkpoint 已有 opt-in 的
-dense 与 hybrid experimental 路径；hybrid 联合路径要求同边界 KV＋state，并在消费前等待两类完成。
-仍拒绝的是 **flash（L3）** 等未完成组合（能力门禁见 `miniinfer/config/engine/capabilities.py`）。底层共享物理 lease 已接通，
-显式 coarse 搬页仍有维护窗口。测试与限定负载性能见[迁移报告](docs/Rust默认生产路径_迁移与性能验收.md)；
-性能优化的继续/停用/冻结裁决见[裁决记录](docs/性能优化裁决_继续_停用与冻结.md)；下方性能表保持原实验口径（见该节说明）。
-
-chunked prefill + overlap + HiCache 的完整方案、GPU metadata executor 取舍及 corner case 验收矩阵见[设计评审](docs/Rust_ChunkedPrefill_Overlap_HiCache_设计与审查.md)。已实现能力、模型测试和未完成门禁见[重构进度](docs/Rust_ChunkedPrefill_Overlap_HiCache_重构进度.md)；尚未通过全部场景的性能验收。
-
-## 性能对比
-
-> 本节数字是**历史口径**：A100-80GB、FA2 后端、旧 Python 调度路径，与当前源码/本机 4060 不可直接比较；当前源码的限定负载验收见[迁移报告](docs/Rust默认生产路径_迁移与性能验收.md) §6 与 `docs/性能优化裁决_继续_停用与冻结.md`。文中提到的 prefill Breakable CUDA Graph 等开关随旧代码一起删除，不再是可运行模式。
-
-### MiniInfer vs vLLM（Qwen3-0.6B, FA2, A100-80GB）
+> 测试环境：NVIDIA GeForce RTX 4060 Laptop GPU (8 GiB)（`max_tokens=128`，`temperature=0.0`，`ignore_eos=true`，`max_context_len=1024`，`gpu_memory_utilization=0.80`，两侧均开启 Prefix Cache / Overlap / CUDA Graph 等全部默认优化）。
 
 <div align="center">
 
-![Performance Comparison](docs/img/perf_comparison.png)
+![MiniInfer vs vLLM Benchmark](docs/img/miniinfer_vs_vllm_2026.png)
 
 </div>
 
-### 初版 vs 优化后
+### 1. Qwen3-0.6B（Dense，fp16，`max_num_seqs=64`）
 
-| 负载 | MiniInfer 初版 | MiniInfer 优化后 | vLLM (FA2) |
-|---|---|---|---|
-| 256 seq × 1024 out（均衡） | 6,422 tok/s | **8,420 tok/s** | 10,136 tok/s |
-| 128 seq × 1024 out（decode-heavy） | 7,233 tok/s | **14,053 tok/s** | 14,359 tok/s |
-| 256 seq × 1024 out（decode-heavy） | KV 不足 | **17,369 tok/s** | 16,333 tok/s |
-| 256 seq × 256 out（短序列） | — | **10,552 tok/s** | 10,050 tok/s |
+| 并发 (请求数)     | 引擎          | Output tok/s |       对比 | TTFT P50 / P99 (ms) | ITL P50 / P99 (ms) | E2E P50 (ms) |
+| :---------------- | :------------ | -----------: | ---------: | ------------------: | -----------------: | -----------: |
+| **c=1** (4 req)   | **MiniInfer** |    **144.4** | **+11.5%** |   **16.56 / 18.32** |    **6.38 / 9.36** |    **891.2** |
+|                   | vLLM 0.31.0   |        129.5 |      1.00× |       16.76 / 18.07 |        7.40 / 9.62 |        969.7 |
+| **c=16** (32 req) | **MiniInfer** |  **1,933.9** |  **+9.4%** |   **35.15 / 38.54** |   **7.90** / 13.24 |  **1,064.0** |
+|                   | vLLM 0.31.0   |      1,768.4 |      1.00× |       43.80 / 44.06 |   8.69 / **10.87** |      1,167.8 |
+| **c=64** (64 req) | **MiniInfer** |  **5,539.7** | **+32.4%** |   **68.63 / 69.88** |  **10.93 / 14.78** |  **1,464.3** |
+|                   | vLLM 0.31.0   |      4,183.3 |      1.00× |     118.55 / 133.75 |      14.47 / 19.10 |      1,941.8 |
 
-> **decode-heavy 场景（长输出）当年的 MiniInfer 优化后反超 vLLM**。当时还接过 opt-in 的 prefill Breakable CUDA Graph（匹配桶时 prefill 步时 3.9×，代价是每桶 0.6–1.6 GB 常驻显存）；该实现已随旧控制面删除，保留此记录只为说明当年的收益口径。
+- **资源占用与启动**：MiniInfer 常驻内存 **1.98 GiB**（vLLM **3.42 GiB**，**−42%**），启动约 **8 s**（vLLM **52 s**，含预热）。
 
-### 优化历程
+### 2. Qwen3.5-0.8B（Hybrid：6 Full + 18 Gated DeltaNet，bf16，`max_num_seqs=16`）
 
-| 优化项 | 效果 |
-|---|---|
-| 消除 decode 热路径 boolean-index / allocator 同步 | CPU 1405ms → 778ms（+81% @32seq） |
-| Sampler 分级路由（temp>0 用 flashinfer 融合采样） | 10× 快于 float32 Gumbel-max |
-| 修复每步 O(seq_len) detokenization | decode-heavy 7,233 → 14,053 tok/s（+94%） |
-| KV 利用率 0.6 → 0.9（与 vLLM 一致） | 256 seq × 长序列不再 KV 耗尽 |
-| FlashInfer backend 修复（layout/page-index/graph） | 全规模正确，设为默认 backend |
-| Overlap + CUDA-graph 流竞态修复 | `schedule_stream.wait_stream(forward_stream)` |
+| 并发 (请求数)     | 引擎                                             |       Output tok/s | TTFT P50 / P99 (ms) | ITL P50 / P99 (ms) | E2E P50 (ms) |     Host RSS |
+| :---------------- | :----------------------------------------------- | -----------------: | ------------------: | -----------------: | -----------: | -----------: |
+| **c=1** (4 req)   | **MiniInfer (CacheArena + Varlen + Decode/Breakable CG)** | **106.9 (+15.6%)** |       56.06 / 59.03 |   **8.96 / 10.30** |  **1,200.8** | **3.44 GiB** |
+|                   | vLLM 0.31.0 (Hybrid CG)                                   |               92.5 |   **53.26 / 53.37** |      10.20 / 15.98 |      1,402.0 |     4.12 GiB |
+| **c=8** (16 req)  | **MiniInfer (CacheArena + Varlen + Decode/Breakable CG)** | **701.9 (+11.7%)** | **106.73 / 133.05** |  **10.56 / 11.83** |  **1,474.8** | **3.44 GiB** |
+|                   | vLLM 0.31.0 (Hybrid CG)                                   |              628.1 |     146.04 / 152.52 |      11.78 / 14.37 |      1,683.2 |     4.12 GiB |
+| **c=16** (32 req) | **MiniInfer (CacheArena + Varlen + Decode/Breakable CG)** | **1,248.7 (+9.4%)** |  **73.36 / 107.43** |  **12.12 / 14.60** |  **1,671.1** | **3.44 GiB** |
+|                   | vLLM 0.31.0 (Hybrid CG)                                   |            1,141.7 |     135.08 / 138.02 |      13.10 / 14.69 |      1,803.0 |     4.12 GiB |
 
-## 架构设计
+> **说明**：MiniInfer 的 Qwen3.5 基于统一 `CacheArena` 双组（`full_kv pack=201` + `gdn_state pack=2`）、原位零搬运 Triton GDN Decode 核、Varlen 批量 GDN Prefill（单次 Triton conv1d + 按 checkpoint 波次批处理 FLA `chunk_gated_delta_rule`）、Hybrid Decode CUDA Graph 与 Hybrid Breakable CUDA Graph，相比早期 eager 基线提速 **3.1–3.8×**，三档并发的**吞吐（+9.4% ~ +15.6%）、Decode ITL（8%–14% 更快）、E2E 延迟及 `c=8/16` TTFT（最高 1.84× 更快）全面领先 vLLM 0.31.0**，同时内存更低（3.44 vs 4.12 GiB）。
+
+---
+
+## 架构概览
 
 ```
-                    ┌──────────────────────────────────────────────┐
-  Client ──────────►│  LLMEngine (Python)                          │
-                    │  ├ preflight   capabilities.resolve_execution│
-                    │  ├ Rust plane  FSM / Scheduler / KvPool /    │
-                    │  │             Radix / PhysicalPlacement     │
-                    │  ├ ModelRunner CUDA Graph / FlashInfer       │
-                    │  ├ KV storage  Physical CUDA tensors         │
-                    │  │             (KVCacheManager storage_only) │
-                    │  └ Detokenizer Offset-based incremental      │
-                    └──────────────────────────────────────────────┘
-       Python 入口 ── tokenizer / API ──► Rust 计划（ABI7 行 + SoA v1）
-                    ──► RustControlPlane（arena ring、metadata H2D、
-                        placement、forward、采样）──► accepted 回执
+  Browser / OpenAI Client (HTTP/1.1 Keep-Alive + Chunked SSE)
+        │  TCP 0.0.0.0:8000 (epoll + SO_REUSEPORT + 16KB 写缓冲合包)
+        ▼
+  csrc/server (HttpServer) + csrc/tokenizer (StreamDetokenizer)
+        │  zero-GIL
+        ▼
+  LLMEngine ──► CppControlPlane (ZOS overlap_depth=1, pinned ring)
+        │            ├── csrc/scheduler (C++20 FSM / Coordinator / LCM BlockPool)
+        │            └── ModelRunner (FlashInfer + Decode CG + Breakable CG)
+        │                     └── CacheArena (单块连续 uint8 GPU buffer + strided 视图)
+        └── Models: Qwen2 / Qwen3 / Qwen3.5 (Full + Gated DeltaNet Hybrid)
 ```
 
-当前源码对应的**架构图与时序图**（Mermaid，含 depth=1 流水、取消与容量压力分支）在[迁移与性能验收](docs/Rust默认生产路径_迁移与性能验收.md)开头；下一步 Host/Flash serving 的设计图是提案，见 `docs/Rust_KV_offload与hybrid_cache_下一阶段设计.md`。
+### 核心文档
+- [C++20 调度器优化与 ZOS Overlap 实测](docs/C++调度器_分块Prefill与缓存协调性能优化.md)
+- [网络库选型与实测对比（Proxygen / Folly / cppzmq / 裸 epoll）](docs/网络库选型与性能优化_Proxygen_Folly_ZMQ_裸Epoll实测对比.md)
 
-### 核心组件
-
-| 组件 | 文件 | 说明 |
-|---|---|---|
-| **LLMEngine** | `engine/llm_engine.py` | 默认 Rust 控制面入口，Python 分词、模型执行和结果交付 |
-| **Scheduler** | `miniinfer-engine/src/scheduler.rs` | Rust 调度、chunked prefill、执行 receipt 和页账本 |
-| **ModelRunner** | `engine/model_runner.py` | 模型前向 + 采样 + CUDA Graph |
-| **KVCacheManager** | `kvcache/kv_cache_manager.py` | `storage_only=True`：只提供物理 CUDA KV 张量，没有 Python page allocator 或 radix |
-| **RustControlPlane** | `engine/rust_control_plane.py` | 原生 SoA packet、future token map、arena ring、forward 与维护流 |
-| **CudaGraphRunner** | `engine/cuda_graph_runner.py` | Decode CUDA Graph 捕获/重放（power-of-2 batch size） |
-
-### Attention Backend
-
-| Backend | 说明 |
-|---|---|
-| **FlashInfer** (`BatchDecodeWithPagedKVCacheWrapper`) | vLLM-grade paged decode，`use_cuda_graph=True`，无 page_size 约束 |
-
-### 支持模型
-
-| 模型 | 文件 | 说明 |
-|---|---|---|
-| Qwen2 | `models/fused_qwen2.py` | 融合 QKV / Gate-Up |
-| Qwen3 | `models/fused_qwen3.py` | QK-Norm + 独立 head_dim |
-| Qwen3-MoE | `models/fused_qwen3_moe.py` | FusedMoE（TP/EP 保留，去量化），移植自 nano-vllm |
-| Qwen3.5（hybrid） | `models/fused_qwen3_5.py` | 32 层里 24 层是 gated DeltaNet 线性注意力、8 层 full attention；full-attention 层走 paged KV，递归/conv 状态按请求维护，前缀复用 = min(页命中, 状态快照边界)，见 `docs/混合模型_KV与递归状态共存的缓存设计.md`；decode 图化与批量 prefill 的实现/踩坑见 `docs/hybrid_decode图化与批量prefill_实现与踩坑.md`。decode 走「批量 + 融合算子」路径（可选依赖 `flash-linear-attention`，缺省自动回退），8 会话聚合 166 tok/s，见性能复盘的优化 10 |
-
-> **KV cache 8 bit**（`MINIINFER_KV_DTYPE=fp8`，默认 `auto`）：存储精度与模型 dtype 解耦，
-> 写入做 `k/scale → e4m3`、读取由 flashinfer 的 `k_scale/v_scale` 在 kernel 内反量化，
-> 同一笔显存预算的 KV token 容量翻倍。**代价已实测**：0.6B 上 GSM8K-100 0.380 → 0.230
-> （e4m3 只有 3 位尾数，且需要校准 scale 才谈得上可用），默认不开，详见
-> `docs/KV量化_int方案与堆栈适配评估.md`。
->
-> **GDN / 线性注意力状态精度**（hybrid）：`MINIINFER_GDN_STATE_DTYPE=fp32|bf16|fp16|fp8`
-> 控制运行态递归状态的存储精度（误差每步回到递推里，掉点见性能复盘优化 12）；
-> `MINIINFER_HYBRID_STATE_COMPRESS=int8` 只压缩**快照**（运行态保持全精度，误差只在存取各一次），
-> 0.8B 每槽 18.84 → 5.49 MiB。hybrid 的开关还有 `MINIINFER_HYBRID_FLA=0`（回退 torch 参考实现）、
-> `MINIINFER_HYBRID_BATCHED_PREFILL=0`（prefill 回退逐序列）、`MINIINFER_HYBRID_STATE_SLOTS`（快照槽位数）。
->
-> **int8 权重**（`MINIINFER_GEMM_BACKEND=int8|quant`）：加载后逐张量把投影换成 int8 + per-channel
-> scale（`quantize_weight_in_place_()`），前向走 W8A16 dequant / W8A8 内核。4B 文本塔 9.0 GB bf16 →
-> 5.10 GB，8 GB 笔记本卡上可跑（GSM8K-100 = 0.76、10.4 tok/s decode；KV 池只剩 ~10k token，`max_num_seqs` 必须小）。
-
-### 推理模式
-
-当前只有单进程：Rust 控制面与 ModelRunner 同进程，overlap 由 `in_flight_depth`（0/1）决定。旧的 ZMQ 多进程流水线
-（Tokenizer / EngineCore / Detokenizer）已连代码一起删除，`use_multiprocess` 不再是参数；host KV/checkpoint
-为 opt-in experimental 路径，flash 仍由能力门禁在加载权重前拒绝。
+---
 
 ## 快速开始
+
+### 1. 构建 C++20 扩展（零外部依赖，无需 vcpkg）
+
+```bash
+cmake -S csrc -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=clang++ -DPython3_EXECUTABLE=.venv/bin/python
+cmake --build build/cpp --parallel 4
+```
+
+### 2. 一键启动服务 + 内置 Chat 页面
+
+```bash
+# 启动 Qwen3-0.6B（或传入 /path/to/qwen3.5-0.8B --dtype bfloat16）
+bash scripts/start_server.sh <model_path> 8000
+```
+
+启动后浏览器直接打开 **`http://127.0.0.1:8000/`** 即可进行流式对话并查看实时 **TTFT / ITL / 吞吐 / 耗时**；同时也兼容标准 OpenAI API（`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health`）。
+
+### 3. Python API 调用
 
 ```python
 from miniinfer.engine.llm_engine import LLMEngine
@@ -162,77 +111,46 @@ from miniinfer.utils import SamplingParams
 
 with LLMEngine(
     model="/path/to/Qwen3-0.6B",
-    max_num_seqs=256,
-    max_context_len=4096,
+    max_num_seqs=64,
+    max_context_len=2048,
 ) as engine:
     outputs = engine.generate(
-        prompts=["Hello, how are you?"],
-        sampling_params=SamplingParams(max_tokens=128, temperature=0.7, seed=42),
+        prompts=["Explain paged attention in two sentences:"],
+        sampling_params=SamplingParams(max_tokens=128, temperature=0.0),
     )
     print(outputs[0]["text"])
 ```
 
-`stream_generate` 走同一条 Rust 执行/提交队列，逐步产出 `StepOutput`；`max_tokens=0` 可用于只预热前缀缓存。可运行示例见
-[`examples/minimal_engine.py`](examples/minimal_engine.py)。
-
-### Benchmark
-
-```bash
-# 吞吐对比（本仓库 0.6B 工作负载）
-PYTHONPATH=. python benchmark/bench_miniinfer.py --model /path/to/model --num-seqs 256
-
-# agent 多轮 / GSM8K 口径见 benchmark/ 下对应 harness 的 --help
-python benchmark/bench_agent_multiturn.py --help
-python benchmark/bench_gsm8k.py --help
-```
-
-> `benchmarks/benchmark_vllm.py` 已不在本仓库（下方 vLLM 对比是历史 A100 口径）；仓库内保留的是 `benchmark/bench_nanovllm.py` 等对照脚本。
-
-## 本机实测与设计文档（`results/`，不随仓库分发）
-
-`results/` 在 `.gitignore` 里：下列文件只存在于本机工作区，干净检出无法打开这些链接，需要按文档里的命令重跑才能复现数字。
-
-- `results/llama_cpp_vs_miniinfer_agent.md`：**llama.cpp vs MiniInfer** 在 τ-bench agent 多轮数据上的实测对比
-  （同模型/同 GPU/同并发；命中率、TTFT、吞吐、KV q8_0、KV 放主机内存、4B 端侧容量）。
-- `results/论文构思_EdgeAgent-KV_端侧Agent推理加速.md`：面向 Agent 多轮端侧推理的论文构思（KV/状态换出 +
-  量化 + 拷贝调度协同），含 130+ 篇核对过的一手文献与成本模型。
-- `results/rust_migration/`：设备层迁移的原始 A/B JSON 与门禁摘要（[迁移报告](docs/Rust默认生产路径_迁移与性能验收.md) §5 引用）。
+---
 
 ## 项目结构
 
 ```
+csrc/
+├── scheduler/    # C++20 调度器、LCM BlockPool、PrefixIndex、CacheCoordinator
+├── server/       # C++20 epoll + SO_REUSEPORT HTTP/1.1 + Chunked SSE 服务
+├── tokenizer/    # C++20 流式 Detokenizer
+└── frontend/     # C++20 ChatTemplate + Reasoning/Tool 解析器
 miniinfer/
-├── config/          # EngineConfig + 模型 Config（Qwen2/Qwen3/Qwen3-MoE/Qwen3.5）
-│   └── engine/      # capabilities.py：加载权重前的能力门禁
-├── engine/
-│   ├── llm_engine.py          # 唯一入口（Rust 控制面）
-│   ├── rust_control_plane.py   # Rust packet / overlap / 维护流
-│   ├── model_runner.py         # 模型前向 + 采样 + CUDA Graph
-│   ├── cuda_graph_runner.py    # Decode CUDA Graph
-│   ├── placement_executor.py   # bind / move 在有序 forward stream 上执行
-│   ├── physical_leases.py      # 逐资源 lease（身份 vs 完成）
-│   ├── metadata_executor.py    # 原生 SoA metadata v1 视图
-│   └── detokenizer.py          # 增量 detokenize
-├── layers/
-│   ├── attention_backend/      # FlashInfer + 实验性 int8 KV 后端
-│   ├── fused_moe/              # FusedMoE（grouped GEMM，TP/EP）
-│   └── ...                     # RMSNorm / RoPE / Sampler / Embedding
-├── models/                     # fused_qwen2 / fused_qwen3 / fused_qwen3_moe / fused_qwen3_5
-├── scheduler/                  # scheduler_batch.py：ForwardBatch / Req 数据结构（调度决策在 Rust）
-├── kvcache/                    # 物理 KV storage、StatePool、unified pool、tier/transfer
-├── loader/                     # 多线程权重加载
-└── utils/                      # logger / profiler / sampling_params / request_validation
+├── engine/       # llm_engine / cpp_control_plane / model_runner / cuda_graph_runner / breakable_cuda_graph_runner
+├── kvcache/      # cache_arena.py（唯一统一 uint8 GPU CacheArena）
+├── layers/       # FlashInferBackend / AttentionImpl / RMSNorm / RoPE / Sampler
+├── models/       # fused_qwen2 / fused_qwen3 / fused_qwen3_5
+└── server/       # cpp_http_server / cpp_frontend
+scripts/
+├── serve.py          # OpenAI API + Chat UI 服务入口
+└── start_server.sh   # 一键构建并启动脚本
+chat_ui.html          # 单文件离线流式 Chat 页面（含 TTFT/ITL/吞吐监控）
 ```
 
-Rust 控制面在 `miniinfer-engine/`（`fsm / scheduler / kv / radix / placement / leases / tier / arena / metadata`），
-CUDA 算子在 `kernels/`（TVM-FFI + CuTe）。
+---
 
 ## 致谢
 
 - [vLLM](https://github.com/vllm-project/vllm) — PagedAttention、Continuous Batching
-- [SGLang](https://github.com/sgl-project/sglang) — Overlap Scheduling、Radix Cache
-- [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) — FusedMoE 实现、Logger 设计
-- [FlashAttention](https://github.com/Dao-AILab/flash-attention) / [FlashInfer](https://github.com/flashinfer-ai/flashinfer) — Attention Kernel
+- [SGLang](https://github.com/sgl-project/sglang) — Overlap Scheduling、Breakable Piecewise CUDA Graph
+- [TokenSpeed](https://github.com/LightSeek) — 统一 `CacheArena`、多组 LCM `BlockPool` 设计理念
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer) / [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) — Attention & Gated DeltaNet Kernel
 
 ## License
 

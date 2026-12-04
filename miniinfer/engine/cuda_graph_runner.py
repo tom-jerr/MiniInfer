@@ -26,7 +26,7 @@ from miniinfer.utils import get_logger
 from miniinfer.utils.profiler_utils import profile_methods
 
 if TYPE_CHECKING:
-  from miniinfer.kvcache.kv_cache_manager import KVCacheManager
+  from miniinfer.kvcache.cache_arena import CacheArena as KVCacheManager
   from miniinfer.layers.attention_backend.base_backend import (
     AttentionBackend,
   )
@@ -54,6 +54,9 @@ class CapturedGraph:
   output_logits: torch.Tensor  # [batch_size, vocab_size]
   # seq_lens as int64 (pre-converted to avoid conversion during replay)
   seq_lens_int64: torch.Tensor = None  # [batch_size]
+  # Hybrid recurrent/conv state slot indices (0 = sentinel, no-op write on padded rows)
+  state_src_slots: torch.Tensor = None  # [batch_size]
+  state_dst_slots: torch.Tensor = None  # [batch_size]
   # ForwardBatch used during graph capture (reused during replay)
   graph_batch: Any = None
   # Backend metadata object whose tensor addresses were used by this graph.
@@ -151,6 +154,8 @@ class CudaGraphRunner:
       req_pool_indices=torch.zeros(batch_size, dtype=torch.int64, device=device),
       output_logits=torch.zeros(batch_size, self.vocab_size, dtype=self.dtype, device=device),
       seq_lens_int64=torch.zeros(batch_size, dtype=torch.int64, device=device),
+      state_src_slots=torch.zeros(batch_size, dtype=torch.int64, device=device),
+      state_dst_slots=torch.zeros(batch_size, dtype=torch.int64, device=device),
     )
 
   def _capture_graph(self, batch_size: int) -> None:
@@ -160,7 +165,7 @@ class CudaGraphRunner:
     This creates a dummy forward pass and captures it into a CUDA graph.
     The static buffers are filled with placeholder values during capture.
     """
-    logger.info(f"Capturing CUDA graph for batch_size={batch_size}...")
+    # logger.info(f"Capturing CUDA graph for batch_size={batch_size}...")
 
     # Create static buffers for this batch size
     captured = self._create_static_buffers(batch_size)
@@ -216,6 +221,8 @@ class CudaGraphRunner:
         all_seqs=None,  # Not needed for forward pass
         attn_backend=self.attn_backend,
       )
+      dummy_batch.state_src_slots = captured.state_src_slots
+      dummy_batch.state_dst_slots = captured.state_dst_slots
       # Warm-up run
       _ = self.model.forward(
         captured.input_ids,
@@ -240,6 +247,8 @@ class CudaGraphRunner:
       all_seqs=None,
       attn_backend=self.attn_backend,
     )
+    graph_batch.state_src_slots = captured.state_src_slots
+    graph_batch.state_dst_slots = captured.state_dst_slots
 
     # Store the graph_batch for replay (will update its tensors via the captured buffers)
     captured.graph_batch = graph_batch
@@ -256,7 +265,7 @@ class CudaGraphRunner:
       captured.output_logits.copy_(output.logits)
 
     self.graphs[batch_size] = captured
-    logger.info(f"CUDA graph captured for batch_size={batch_size}")
+    # logger.info(f"CUDA graph captured for batch_size={batch_size}")
 
   def warmup(self) -> None:
     """
@@ -275,7 +284,9 @@ class CudaGraphRunner:
       self._capture_graph(batch_size)
 
     torch.cuda.synchronize()
-    logger.info(f"CUDA graph warmup complete. Captured {len(self.graphs)} graphs.")
+    logger.info(
+      f"CUDA graph warmup complete. Captured {[i for i in self.capture_batch_sizes]} graphs."
+    )
 
   def replay(self, forward_batch: ForwardBatch) -> BaseModelOutput:
     """
@@ -361,6 +372,18 @@ class CudaGraphRunner:
       captured.block_table[:actual_bs, :num_blocks].copy_(actual_blocks)
       if num_blocks < captured.block_table.shape[1]:
         captured.block_table[:actual_bs, num_blocks:].zero_()
+
+    # Copy hybrid recurrent/conv state slot indices if present
+    state_src = getattr(forward_batch, "state_src_slots", None)
+    state_dst = getattr(forward_batch, "state_dst_slots", None)
+    if state_src is not None and state_dst is not None:
+      captured.state_src_slots[:actual_bs].copy_(state_src)
+      captured.state_dst_slots[:actual_bs].copy_(state_dst)
+      if actual_bs < padded_bs:
+        # Sentinel 0: in-place GDN kernels skip writes when dst == 0 so padded rows
+        # never race or corrupt request 0's live recurrent/conv state.
+        captured.state_src_slots[actual_bs:padded_bs].zero_()
+        captured.state_dst_slots[actual_bs:padded_bs].zero_()
 
     # Pad remaining slots if needed
     if actual_bs < padded_bs:

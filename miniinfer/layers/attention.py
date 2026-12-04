@@ -333,11 +333,18 @@ class AttentionImpl(nn.Module):
     self.scaling = scaling
     self.layer_id = layer_id
     self.use_irope = use_irope
+    self.sliding_window_size = -1
+    self.cache_group_id: str | None = None
+    self.cache_group_index: int = 0
     self.k_scale = None
     self.v_scale = None
     self.k_scale_float = None
     self.v_scale_float = None
     self.quant_method = None
+
+  def bind_cache_group(self, group_id: str, group_index: int = 0) -> None:
+    self.cache_group_id = str(group_id)
+    self.cache_group_index = int(group_index)
 
   def forward(
     self,
