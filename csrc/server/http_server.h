@@ -279,6 +279,10 @@ class HttpServer {
   uint16_t port() const { return bound_port_; }
   bool is_running() const { return running_.load(); }
   void set_index_html(std::string html) { index_html_ = std::move(html); }
+  void set_metrics_json(std::string json) {
+    std::lock_guard<std::mutex> lk(metrics_mu_);
+    metrics_json_ = std::move(json);
+  }
 
   // Non-blocking drain of pending inference requests.
   std::vector<IncomingRequest> poll_requests() {
@@ -894,6 +898,15 @@ class HttpServer {
       bool alive = queue_json_response_(w, fd, 200, "OK", resp, keep_alive);
       return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
     }
+    if (method == "GET" && (path == "/v1/metrics" || path == "/metrics")) {
+      std::string snap;
+      {
+        std::lock_guard<std::mutex> lk(metrics_mu_);
+        snap = metrics_json_;
+      }
+      bool alive = queue_json_response_(w, fd, 200, "OK", snap, keep_alive);
+      return alive && w.conns.at(fd).state == ConnState::kReadingReq && !w.conns.at(fd).in_buf.empty();
+    }
     if (method != "POST" ||
         (path != "/v1/completions" && path != "/v1/chat/completions" && path != "/v1/chat/completions/render")) {
       bool alive = queue_json_response_(w, fd, 404, "Not Found", "{\"error\":\"not found\"}", keep_alive);
@@ -1161,6 +1174,9 @@ class HttpServer {
 
   std::mutex cancel_mu_;
   std::vector<uint64_t> cancelled_ids_;
+
+  mutable std::mutex metrics_mu_;
+  std::string metrics_json_ = "{}";
 };
 
 }  // namespace miniinfer::srv

@@ -7,6 +7,7 @@ import argparse
 import os
 import signal
 from pathlib import Path
+from typing import Any, Literal
 
 from miniinfer.engine.llm_engine import LLMEngine
 from miniinfer.server.cpp_http_server import OpenAIServer
@@ -53,6 +54,19 @@ def main() -> None:
   )
   if args.dtype in dtype_map:
     engine_kwargs["dtype"] = dtype_map[args.dtype]
+  else:
+    try:
+      from transformers import AutoConfig
+
+      hf_cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
+      text_cfg = getattr(hf_cfg, "text_config", None) or hf_cfg
+      raw_dtype = getattr(text_cfg, "dtype", None) or getattr(text_cfg, "torch_dtype", None)
+      if raw_dtype in (_torch.bfloat16, "bfloat16") and _torch.cuda.is_bf16_supported():
+        engine_kwargs["dtype"] = _torch.bfloat16
+      elif raw_dtype in (_torch.float16, "float16"):
+        engine_kwargs["dtype"] = _torch.float16
+    except Exception:  # noqa: BLE001
+      pass
   engine = LLMEngine(**engine_kwargs)
 
   # Run one dummy prefill+decode request so FlashInfer's prefill kernel JIT finishes
@@ -78,15 +92,8 @@ def main() -> None:
   port = srv.start(args.host, args.port, num_workers=args.workers)
   bcg_runner = getattr(engine.model_runner, "breakable_graph_runner", None)
   bcg_on = bool(bcg_runner and bcg_runner.is_available())
-  display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
   logger.info(
-    f"MiniInfer server ready (TCP {args.host}:{port}):\n"
-    f"  Chat UI : http://{display_host}:{port}/"
-    + (f" ({ui_path.name})" if ui_path else " [chat_ui.html not found]")
-    + "\n"
-    f"  API     : http://{display_host}:{port}/v1/chat/completions\n"
-    f"  Model   : {model_name} (backend={engine.execution_backend}, "
-    f"overlap={not args.no_overlap}, decode_cg={not args.eager}, breakable_cg={bcg_on})",
+    f"MiniInfer server ready (TCP {args.host}:{port}), Model {model_name} (backend={engine.execution_backend}, overlap={not args.no_overlap}, decode_cg={not args.eager}, breakable_cg={bcg_on})",
   )
 
   stop = False
